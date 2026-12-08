@@ -37,7 +37,7 @@
     "node-pty": "1.2.0-beta.11",
     "socks": "^2.8.10",
     "ssh2": "^1.17.0",
-    "ws": "^8.21.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
