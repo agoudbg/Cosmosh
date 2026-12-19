@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdtempSync } from 'node:fs';
+import { chmodSync, mkdtempSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -101,7 +101,8 @@ type TestSftpSessionServiceInternals = {
   watchSessionTransport(session: TestSftpSession): void;
 };
 
-const TEST_SFTP_TEMP_ROOT_PATH = mkdtempSync(path.join(os.tmpdir(), 'cosmosh-sftp-test-root-'));
+// Main passes a canonical root to Backend, even when the OS temp directory is reached through a symlink.
+const TEST_SFTP_TEMP_ROOT_PATH = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'cosmosh-sftp-test-root-')));
 
 if (process.platform !== 'win32') {
   chmodSync(TEST_SFTP_TEMP_ROOT_PATH, 0o700);
