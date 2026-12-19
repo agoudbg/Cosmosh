@@ -4,6 +4,7 @@ import {
   type ApiSftpUploadFileResponse,
   compareSftpEntryNames,
   compareSftpNames,
+  parseSftpRemotePath,
   type SftpUploadLocalFile,
   type SftpUploadRejectedLocalEntry,
 } from '@cosmosh/api-contract';
@@ -593,7 +594,7 @@ const SFTP: React.FC<SFTPProps> = ({
       }
 
       const fallbackPath = connectionIntent.initialPath ?? '.';
-      const candidatePaths = Array.from(new Set([preferredPath.trim() || fallbackPath, fallbackPath]));
+      const candidatePaths = Array.from(new Set([parseSftpRemotePath(preferredPath) ?? fallbackPath, fallbackPath]));
       const trustRejectedMessage = t('ssh.hostFingerprintNotTrusted');
       const systemProxyRules = await resolveSystemProxyRulesForServerId(connectionIntent.serverId);
 
@@ -1253,12 +1254,12 @@ const SFTP: React.FC<SFTPProps> = ({
 
   const navigateToPath = React.useCallback(
     async (directoryPath: string): Promise<boolean> => {
-      const trimmedPath = directoryPath.trim();
-      if (!hasSftpSession || !trimmedPath) {
+      const requestedPath = parseSftpRemotePath(directoryPath);
+      if (!hasSftpSession || !requestedPath) {
         return false;
       }
 
-      const loadedPath = await loadDirectory(trimmedPath);
+      const loadedPath = await loadDirectory(requestedPath);
       if (!loadedPath) {
         return false;
       }
@@ -1416,7 +1417,7 @@ const SFTP: React.FC<SFTPProps> = ({
     async (entry: ApiSftpEntry): Promise<void> => {
       const nextName = renameInput.trim();
       cancelInlineEdit();
-      if (!nextName || nextName === entry.name || !hasSftpSession) {
+      if (!nextName || renameInput === entry.name || nextName === entry.name || !hasSftpSession) {
         return;
       }
 
@@ -1598,7 +1599,7 @@ const SFTP: React.FC<SFTPProps> = ({
         }
 
         const target = detailItem.entry.symlinkTarget;
-        const targetPath = target?.resolvedPath?.trim() ?? '';
+        const targetPath = parseSftpRemotePath(target?.resolvedPath);
         if (!target || !targetPath || target.status !== 'exists') {
           notifyError(t('sftp.symlinkTargetLocationUnavailable'));
           return;

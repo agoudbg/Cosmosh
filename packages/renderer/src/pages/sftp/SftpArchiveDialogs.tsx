@@ -1,7 +1,8 @@
-import type {
-  ApiSftpArchiveCompressionLevel,
-  ApiSftpArchiveConflictResolution,
-  ApiSftpArchiveFormat,
+import {
+  type ApiSftpArchiveCompressionLevel,
+  type ApiSftpArchiveConflictResolution,
+  type ApiSftpArchiveFormat,
+  parseSftpRemotePath,
 } from '@cosmosh/api-contract';
 import { Archive, CopyPlus, FolderOpen, TriangleAlert } from 'lucide-react';
 import React from 'react';
@@ -250,13 +251,13 @@ export const SftpArchiveDestinationDialog: React.FC<SftpArchiveDestinationDialog
     if (prompt) setTargetDirectoryPath(prompt.initialPath);
   }, [prompt]);
 
-  const normalizedPath = targetDirectoryPath.trim();
+  const normalizedPath = parseSftpRemotePath(targetDirectoryPath) ?? '';
   const hasInvalidPath =
     !normalizedPath ||
     normalizedPath === '/' ||
     normalizedPath === '.' ||
     !normalizedPath.startsWith('/') ||
-    normalizedPath.includes('\\') ||
+    targetDirectoryPath.includes('\\') ||
     hasControlCharacters(normalizedPath);
   const canSubmit = Boolean(activePrompt && !hasInvalidPath);
 

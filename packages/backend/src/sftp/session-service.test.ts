@@ -703,6 +703,55 @@ test('joinSftpPath builds stable remote child paths', () => {
   assert.equal(joinSftpPath('.', 'relative'), 'relative');
 });
 
+test('absolute paths from a directory listing retain literal backslashes and whitespace', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const names = ['report ', 'folder\\child', '目录\t', ' .config'];
+  const attrs = createTestSftpStats({ size: 9, mtime: 1_710_000_000 });
+  const sftp = createListSftpMock({ '/srv': names.map((filename) => ({ filename, attrs })) });
+  const removed: string[] = [];
+  Object.assign(sftp, {
+    lstat: (_path: string, callback: (error: null, stats: TestSftpStats) => void) => callback(null, attrs),
+    unlink: (entryPath: string, callback: (error: null) => void) => {
+      removed.push(entryPath);
+      callback(null);
+    },
+  });
+  session.sftp = sftp;
+  registerTestSession(service, session);
+
+  const listing = await service.listDirectory(session.sessionId, '/srv');
+  assert.equal(listing.type, 'success');
+  const result = await service.runBatchOperation(session.sessionId, {
+    operation: 'delete',
+    entries: listing.entries.map(({ path, type }) => ({ path, type })),
+  });
+  assert.equal(result.type, 'success');
+  assert.equal(result.completedCount, names.length);
+  assert.deepEqual(removed.sort(), names.map((name) => '/srv/' + name).sort());
+});
+
+test('recursive deletes reject directory markers before accessing the remote filesystem', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const sftp = new EventEmitter() as TestDeleteSftp;
+  const inspected: string[] = [];
+  sftp.lstat = (entryPath, callback) => {
+    inspected.push(entryPath);
+    callback(null, createTestSftpStats({ size: 1, mtime: 1_710_000_000 }));
+  };
+  sftp.unlink = (_entryPath, callback) => callback(null);
+  session.sftp = sftp;
+  registerTestSession(service, session);
+
+  for (const input of ['.', './', 'dir/../', '..', '../', '../../', '/srv/..', '/']) {
+    assert.equal((await service.deleteEntry(session.sessionId, input, true)).type, 'failed', input);
+  }
+  assert.deepEqual(inspected, []);
+  assert.equal((await service.deleteEntry(session.sessionId, '../sibling', true)).type, 'success');
+  assert.deepEqual(inspected, ['../sibling']);
+});
+
 test('resolveSftpEntryType maps POSIX file bits', () => {
   assert.equal(resolveSftpEntryType(0o040755), 'directory');
   assert.equal(resolveSftpEntryType(0o100644), 'file');
@@ -714,6 +763,8 @@ test('resolveSftpEntryHiddenState detects dot-prefixed entries', () => {
   assert.equal(resolveSftpEntryHiddenState('.env', { mode: 0o100644 } as never), true);
   assert.equal(resolveSftpEntryHiddenState('.config', { mode: 0o040755 } as never), true);
   assert.equal(resolveSftpEntryHiddenState('visible.txt', { mode: 0o100644 } as never), false);
+  assert.equal(resolveSftpEntryHiddenState(' .config', { mode: 0o100644 } as never), false);
+  assert.equal(resolveSftpEntryHiddenState('. ', { mode: 0o100644 } as never), true);
 });
 
 test('resolveSftpEntryHiddenState detects server-provided extended hidden markers', () => {

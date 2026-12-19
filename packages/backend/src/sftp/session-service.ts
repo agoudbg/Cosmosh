@@ -16,6 +16,7 @@ import {
   type ApiSftpTaskErrorCode,
   type ApiSftpTaskOperationType,
   type ApiSftpTaskResult,
+  parseSftpRemotePath,
   sortSftpEntriesByBrowserOrder,
 } from '@cosmosh/api-contract';
 import type { Prisma, PrismaClient } from '@prisma/client';
@@ -623,8 +624,7 @@ const parseSftpHiddenMarkerValue = (value: unknown): boolean | null => {
  * @returns Whether the entry is hidden by server metadata or dot-prefix convention.
  */
 export const resolveSftpEntryHiddenState = (name: string, stats: Stats): boolean => {
-  const trimmedName = name.trim();
-  if (trimmedName.startsWith('.') && trimmedName !== '.' && trimmedName !== '..') {
+  if (name.startsWith('.') && name !== '.' && name !== '..') {
     return true;
   }
 
@@ -654,17 +654,8 @@ export const resolveSftpEntryHiddenState = (name: string, stats: Stats): boolean
  * @param input Raw path input.
  * @returns Normalized POSIX path with root preserved.
  */
-export const normalizeSftpPathInput = (input: string | undefined): string => {
-  const trimmed = input?.trim();
-  if (!trimmed || trimmed === '.') {
-    return '.';
-  }
-
-  const slashNormalized = trimmed.replace(/\\/g, '/');
-  const normalized = POSIX_PATH.normalize(slashNormalized);
-
-  return normalized === '' ? '.' : normalized;
-};
+export const normalizeSftpPathInput = (input: string | undefined): string =>
+  POSIX_PATH.normalize(parseSftpRemotePath(input) ?? '.');
 
 /**
  * Builds a child path without allowing platform-specific separators to leak into SFTP paths.
@@ -706,10 +697,11 @@ export const buildSftpCopyTargetCandidate = (targetPath: string, attempt: number
  * Checks whether a normalized path is safe for mutating entry-level operations.
  *
  * @param targetPath Normalized SFTP path.
- * @returns True when the path targets a concrete entry instead of the root/current marker.
+ * @returns True when the normalized path names a concrete entry.
  */
 export const isMutableSftpEntryPath = (targetPath: string): boolean => {
-  return targetPath !== '' && targetPath !== '.' && targetPath !== '/';
+  const name = POSIX_PATH.basename(targetPath);
+  return name !== '' && name !== '.' && name !== '..';
 };
 
 /**

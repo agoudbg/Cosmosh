@@ -58,6 +58,7 @@ export {
   compareSftpEntryNames,
   compareSftpNames,
   isSftpDirectoryListColumnId,
+  parseSftpRemotePath,
   sortSftpEntriesByBrowserOrder,
 } from './sftp';
 export type {

@@ -7,6 +7,21 @@ export type SftpNamedItem = {
   name: string;
 };
 
+/**
+ * Preserves absolute POSIX paths from directory listings, where trailing spaces
+ * and backslashes are literal filename characters.
+ *
+ * @param value Remote path field or address input.
+ * @returns The exact absolute path, normalized user input, or undefined for missing input.
+ */
+export const parseSftpRemotePath = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+
+  return value.startsWith('/') ? value : value.trim().replaceAll('\\', '/') || undefined;
+};
+
 /** Supported right-side SFTP auxiliary sidebar modes. */
 export const SFTP_AUXILIARY_SIDEBAR_MODES = ['details', 'preview', 'off'] as const;
 

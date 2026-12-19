@@ -174,7 +174,7 @@ sequenceDiagram
 
 ## 5. 目录列表与文件操作
 
-Backend 始终将 SFTP 路径视为 POSIX 路径，不受运行 Cosmosh 的宿主 OS 影响。
+Backend 始终将 SFTP 路径视为 POSIX 路径，不受运行 Cosmosh 的宿主 OS 影响。对于以 `/` 开头的路径，目录导航、任务调度和文件操作都会保留各级名称中的反斜线和空白字符。其他输入仍允许首尾空白和 Windows 风格的路径分隔符。
 
 SSH 到 SFTP 的交接只接受显式远程目录选区：绝对路径、home 相对路径、点相对路径，以及 `file://` URL。Renderer 会在作为结构化 `initialPath` 传递前去掉简单包裹引号和末尾标点；它不会执行 shell 命令，也不会为裸相对名称推断终端当前工作目录。
 
@@ -296,7 +296,7 @@ SFTP 使用与 SSH 相同的服务器、钥匙链、凭据解密与 host fingerp
 - 文本预览写入只接受 UTF-8 字符串，强制执行 backend 预览写入大小上限，要求远程目标是普通文件，并在通过远程临时文件替换目标前保留既有远程冲突守卫。
 - 上传写回只接受通过已校验临时文件流程选定的本地路径；当远程目标不是普通文件时拒绝远程写入。Backend 会先用 lexical containment、`lstat` 和 `realpath` 对 canonical Main-owned root 校验上传源，然后才打开文件。非覆盖写入还会在远程冲突快照不再匹配时拒绝；覆盖写入必须经过 renderer 第二次显式确认，并携带 `overwrite: true`。
 - 原生上传选择与外部文件拖放不会向 renderer 授予任意文件系统读取权限。对于拖放，renderer 只把 `File` 对象传给 preload；preload 使用 Electron `webUtils.getPathForFile(...)` 创建窄 IPC payload 交给 main。Main 只会把用户选中或拖入的普通文件复制进受控临时根目录，backend 只接受该 canonical root 下的上传文件，cleanup IPC 在删除暂存文件前会校验每个候选路径。
-- Backend 会拒绝空的可变目标，以及用于写操作的根目录/当前目录标记。
+- Backend 会拒绝目标为空或路径规范化后只指向根目录、当前目录或上级目录标记的写操作。目录导航仍支持这些标记。
 
 ## 7. Renderer UX 契约
 

@@ -36,6 +36,7 @@ import {
   type ApiSftpWriteFileResponse,
   createApiSuccess,
   MAX_SYSTEM_PROXY_RULES_LENGTH,
+  parseSftpRemotePath,
 } from '@cosmosh/api-contract';
 
 import { SftpArchiveError } from '../../sftp/archive-service.js';
@@ -181,7 +182,7 @@ const parseCreateSftpSessionRequest = (payload: unknown): ValidationResult<Norma
     };
   }
 
-  const initialPath = normalizeOptionalString(payload.initialPath) ?? '.';
+  const initialPath = parseSftpRemotePath(payload.initialPath) ?? '.';
   const systemProxyRules = normalizeOptionalString(payload.systemProxyRules);
   if (
     payload.systemProxyRules !== undefined &&
@@ -224,7 +225,7 @@ const parseSftpPathRequest = (payload: unknown): ValidationResult<NormalizedSftp
     };
   }
 
-  const requestedPath = normalizeOptionalString(payload.path);
+  const requestedPath = parseSftpRemotePath(payload.path);
   if (!requestedPath) {
     return {
       error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -251,7 +252,7 @@ const parseSftpDownloadFileRequest = (payload: unknown): ValidationResult<Normal
     };
   }
 
-  const requestedPath = normalizeOptionalString(payload.path);
+  const requestedPath = parseSftpRemotePath(payload.path);
   if (!requestedPath) {
     return {
       error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -294,7 +295,7 @@ const parseSftpUploadFileRequest = (payload: unknown): ValidationResult<Normaliz
     };
   }
 
-  const requestedPath = normalizeOptionalString(payload.path);
+  const requestedPath = parseSftpRemotePath(payload.path);
   if (!requestedPath) {
     return {
       error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -374,7 +375,7 @@ const parseSftpWriteFileRequest = (payload: unknown): ValidationResult<Normalize
     };
   }
 
-  const requestedPath = normalizeOptionalString(payload.path);
+  const requestedPath = parseSftpRemotePath(payload.path);
   if (!requestedPath) {
     return {
       error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -431,8 +432,8 @@ const parseSftpSourceTargetRequest = (payload: unknown): ValidationResult<Normal
     };
   }
 
-  const sourcePath = normalizeOptionalString(payload.sourcePath);
-  const targetPath = normalizeOptionalString(payload.targetPath);
+  const sourcePath = parseSftpRemotePath(payload.sourcePath);
+  const targetPath = parseSftpRemotePath(payload.targetPath);
   if (!sourcePath || !targetPath) {
     return {
       error: buildValidationError('errors.sftp.sourceTargetRequired', 'sourcePath and targetPath are required.'),
@@ -499,7 +500,7 @@ const parseSftpEntryDetailsRequest = (payload: unknown): ValidationResult<Normal
 
   const paths: string[] = [];
   for (const pathValue of payload.paths) {
-    const entryPath = normalizeOptionalString(pathValue);
+    const entryPath = parseSftpRemotePath(pathValue);
     if (!entryPath) {
       return {
         error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -552,7 +553,7 @@ const parseSftpBatchOperationRequest = (payload: unknown): ValidationResult<Norm
       };
     }
 
-    const entryPath = normalizeOptionalString(entry.path);
+    const entryPath = parseSftpRemotePath(entry.path);
     if (!entryPath) {
       return {
         error: buildValidationError('errors.sftp.pathRequired', 'path is required.'),
@@ -571,7 +572,7 @@ const parseSftpBatchOperationRequest = (payload: unknown): ValidationResult<Norm
     });
   }
 
-  const targetDirectoryPath = normalizeOptionalString(payload.targetDirectoryPath);
+  const targetDirectoryPath = parseSftpRemotePath(payload.targetDirectoryPath);
   if (
     (payload.operation === 'copy' || payload.operation === 'move' || payload.operation === 'link') &&
     !targetDirectoryPath
@@ -721,7 +722,7 @@ const parseSftpArchiveOperationRequest = (
   }
 
   if (payload.type === 'compress') {
-    const targetDirectoryPath = normalizeOptionalString(payload.targetDirectoryPath);
+    const targetDirectoryPath = parseSftpRemotePath(payload.targetDirectoryPath);
     const archiveName = normalizeOptionalString(payload.archiveName);
     if (!Array.isArray(payload.sourcePaths) || payload.sourcePaths.length === 0) {
       return {
@@ -731,7 +732,7 @@ const parseSftpArchiveOperationRequest = (
         ),
       };
     }
-    const sourcePaths = payload.sourcePaths.map(normalizeOptionalString);
+    const sourcePaths = payload.sourcePaths.map(parseSftpRemotePath);
     if (sourcePaths.some((sourcePath) => !sourcePath)) {
       return { error: buildValidationError('errors.sftp.pathRequired', 'path is required.') };
     }
@@ -764,8 +765,8 @@ const parseSftpArchiveOperationRequest = (
   }
 
   if (payload.type === 'extract') {
-    const archivePath = normalizeOptionalString(payload.archivePath);
-    const targetDirectoryPath = normalizeOptionalString(payload.targetDirectoryPath);
+    const archivePath = parseSftpRemotePath(payload.archivePath);
+    const targetDirectoryPath = parseSftpRemotePath(payload.targetDirectoryPath);
     if (!archivePath || !targetDirectoryPath || !isSftpArchiveDestinationMode(payload.destinationMode)) {
       return {
         error: buildValidationError(

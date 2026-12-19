@@ -12,6 +12,7 @@ import {
   type ApiSftpArchiveFormat,
   type ApiSftpArchiveOperationData,
   type ApiSftpArchiveOperationRequest,
+  parseSftpRemotePath,
 } from '@cosmosh/api-contract';
 import type { Client, ClientChannel, SFTPWrapper, Stats } from 'ssh2';
 
@@ -1021,7 +1022,7 @@ const validateArchiveRequest = (request: ApiSftpArchiveOperationRequest): void =
 };
 
 /** Normalizes one structured remote path while preserving POSIX semantics. */
-const normalizeRemotePath = (value: string): string => POSIX_PATH.normalize(value.replace(/\\/g, '/'));
+const normalizeRemotePath = (value: string): string => POSIX_PATH.normalize(parseSftpRemotePath(value) ?? '.');
 
 /** Returns the standard temporary-file extension for a canonical format. */
 const archiveExtension = (format: ApiSftpArchiveFormat): string =>

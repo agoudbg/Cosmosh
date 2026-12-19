@@ -505,6 +505,16 @@ test('SftpArchiveService compresses hostile basenames through quoted fixed comma
   assert.equal(host.nodes.has('/srv/output.tar'), true);
 });
 
+test('SftpArchiveService compresses a literal backslash in a selected POSIX basename', async () => {
+  const { host, service, session } = createArchiveTestContext();
+  const sourcePath = '/srv/log\\archive ';
+  host.addFile(sourcePath, 'input');
+  const operation = await service.startOperation(session, { ...TAR_REQUEST, sourcePaths: [sourcePath] });
+  const completed = await service.waitForOperation(session.sessionId, operation.operationId);
+  assert.equal(completed.state, 'succeeded');
+  assert.ok(host.commands.some((command) => command.includes("'./log\\archive '")));
+});
+
 test('SftpArchiveService keeps a completed compression commit successful after late cancellation', async () => {
   const { host, service, session } = createArchiveTestContext();
   host.addFile('/srv/input.txt', 'input');

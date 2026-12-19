@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
+import { parseSftpRemotePath } from '@cosmosh/api-contract';
+
 /**
  * Stable task failure used when the queue wait and runner exceed one shared deadline.
  */
@@ -252,12 +254,7 @@ export class SftpTaskCancelledError extends Error {
  * @returns Canonical absolute POSIX path or the conservative root claim.
  */
 export const normalizeSftpTaskClaimPath = (input: string): string => {
-  const trimmed = input.trim();
-  if (!trimmed) {
-    return '/';
-  }
-
-  const normalized = POSIX_PATH.normalize(trimmed.replace(/\\/g, '/'));
+  const normalized = POSIX_PATH.normalize(parseSftpRemotePath(input) ?? '/');
   if (!normalized.startsWith('/')) {
     return '/';
   }

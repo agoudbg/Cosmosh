@@ -149,6 +149,33 @@ test('SFTP task start route accepts rename and forwards the normalized descripto
   ]);
 });
 
+test('SFTP task routes retain absolute POSIX path components in request bodies', async () => {
+  const requests: ApiSftpStartTaskRequest[] = [];
+  const app = createSftpTaskRouteApp({
+    startTask: (_sessionId, request) => {
+      requests.push(request);
+      return { type: 'success', task: RETAINED_TASK };
+    },
+    listTasks: () => [],
+    getTask: () => null,
+  });
+  const sourcePath = '/workspace/report ';
+  const targetPath = '/workspace/log\\archive\t';
+  const tasks: ApiSftpStartTaskRequest[] = [
+    { operation: 'rename', payload: { sourcePath, targetPath } },
+    {
+      operation: 'batch',
+      payload: { operation: 'copy', entries: [{ path: sourcePath, type: 'file' }], targetDirectoryPath: targetPath },
+    },
+  ];
+
+  for (const task of tasks) {
+    const response = await postJson(app, getTaskCollectionPath(SESSION_ID), task);
+    assert.equal(response.status, 202);
+  }
+  assert.deepEqual(requests, tasks);
+});
+
 test('SFTP task start route requires transfer ids and forwards authorized local paths', async () => {
   const calls: Array<{ sessionId: string; request: ApiSftpStartTaskRequest }> = [];
   const app = createSftpTaskRouteApp({

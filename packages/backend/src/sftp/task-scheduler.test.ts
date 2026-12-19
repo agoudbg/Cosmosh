@@ -221,6 +221,14 @@ test('task claim normalization is conservative and segment-aware', () => {
   assert.equal(doSftpTaskClaimsConflict('/foo', '/foobar'), false);
 });
 
+test('task claims distinguish literal POSIX names and retain their actual descendants', () => {
+  const directory = '/srv/log\\archive ';
+  const claim = normalizeSftpTaskClaimPath(directory);
+  assert.equal(claim, directory);
+  assert.equal(doSftpTaskClaimsConflict(claim, normalizeSftpTaskClaimPath(directory + '/child')), true);
+  assert.equal(doSftpTaskClaimsConflict(claim, '/srv/log/archive'), false);
+});
+
 test('scheduler enforces total, heavy, and mutation limits independently', async () => {
   const totalScheduler = createScheduler(new FakeClock(), {
     total: 1,
