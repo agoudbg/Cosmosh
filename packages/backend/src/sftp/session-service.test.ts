@@ -1233,6 +1233,24 @@ test('SftpSessionService downloadFile writes large content and records completed
   }
 });
 
+test('downloads can replace a valid long filename without lengthening its temporary sibling past the limit', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/srv/report.txt';
+  session.sftp = createDownloadSftpMock(remotePath, Buffer.from('replacement'));
+  registerTestSession(service, session);
+  const name = 'r'.repeat(246) + '.txt';
+  const destination = await createUploadableTempFile(name, 'previous');
+  try {
+    const result = await service.downloadFile(session.sessionId, remotePath, destination.localPath);
+    assert.equal(result.type, 'success');
+    assert.equal(await fs.readFile(destination.localPath, 'utf8'), 'replacement');
+    assert.deepEqual(await fs.readdir(path.dirname(destination.localPath)), [name]);
+  } finally {
+    await destination.cleanup();
+  }
+});
+
 test('SftpSessionService downloadFile leaves the file beside the selected destination untouched', async () => {
   const service = createTestSftpSessionService();
   const session = createTestSftpSession();
@@ -1426,6 +1444,37 @@ test('SftpSessionService uploadFile replaces a matching remote regular file', as
     assert.equal(progress?.totalBytes, 14);
   } finally {
     await uploadableFile.cleanup();
+  }
+});
+
+test('long multibyte upload and preview targets use short temporary basenames in the same directory', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const target = '/srv/' + '文'.repeat(82) + '.txt';
+  const remote = createUploadSftpMock({ [target]: createTestSftpStats({ size: 8, mtime: 1_710_000_000 }) });
+  session.sftp = remote.sftp;
+  registerTestSession(service, session);
+  const source = await createUploadableTempFile('input.txt', 'new data');
+  try {
+    const snapshot = { size: 8, modifiedAt: new Date(1_710_000_000 * 1000).toISOString() };
+    const result = await service.uploadFile(session.sessionId, target, source.localPath, snapshot);
+    assert.equal(result.type, 'success');
+    const save = await service.writeTextFile(session.sessionId, target, 'updated', {
+      size: 8,
+      modifiedAt: new Date(1_710_000_010 * 1000).toISOString(),
+    });
+    assert.equal(save.type, 'success');
+    assert.equal(new Set(remote.writes).size, 2);
+    for (const file of remote.writes) {
+      assert.equal(path.posix.dirname(file), '/srv');
+      assert.ok(Buffer.byteLength(path.posix.basename(file)) <= 255);
+    }
+    assert.deepEqual(
+      remote.renames,
+      remote.writes.map((sourcePath) => ({ sourcePath, targetPath: target })),
+    );
+  } finally {
+    await source.cleanup();
   }
 });
 

@@ -531,6 +531,7 @@ const DEFAULT_DIRECTORY_MODE = 0o755;
 const DEFAULT_READ_FILE_MAX_BYTES = 256 * 1024;
 const MAX_READ_FILE_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_WRITE_FILE_CONTENT_BYTES = MAX_READ_FILE_MAX_BYTES;
+const MAX_TEMPORARY_BASENAME_BYTES = 255;
 
 type SftpStatsWithExtendedAttributes = Stats & {
   readonly extended?: unknown;
@@ -676,6 +677,19 @@ export const joinSftpPath = (parent: string, name: string): string => {
   }
 
   return POSIX_PATH.normalize(`${parent}/${name}`);
+};
+
+/**
+ * Keeps a recognizable temporary sibling name when it fits the common 255-byte
+ * component limit. Long names retain the unique suffix without truncating UTF-8.
+ *
+ * @param targetName Final local or remote basename.
+ * @returns Hidden temporary basename in the destination directory.
+ */
+const buildSftpTemporaryBasename = (targetName: string): string => {
+  const suffix = `.cosmosh-${randomUUID()}.tmp`;
+  const candidate = `.${targetName}${suffix}`;
+  return Buffer.byteLength(candidate) <= MAX_TEMPORARY_BASENAME_BYTES ? candidate : suffix;
 };
 
 /**
@@ -4129,10 +4143,7 @@ export class SftpSessionService {
     transfer: SftpFileTransfer,
   ): Promise<number> {
     const localDirectory = path.dirname(localPath);
-    const temporaryPath = path.join(
-      localDirectory,
-      `.${path.basename(localPath)}.cosmosh-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`,
-    );
+    const temporaryPath = path.join(localDirectory, buildSftpTemporaryBasename(path.basename(localPath)));
 
     await fs.mkdir(localDirectory, { recursive: true });
 
@@ -4177,10 +4188,7 @@ export class SftpSessionService {
     transfer: SftpFileTransfer,
   ): Promise<void> {
     const remoteDirectory = this.resolveParentPath(targetPath) ?? '.';
-    const temporaryPath = joinSftpPath(
-      remoteDirectory,
-      `.${this.resolveEntryName(targetPath)}.cosmosh-${Date.now()}-${randomUUID()}.tmp`,
-    );
+    const temporaryPath = joinSftpPath(remoteDirectory, buildSftpTemporaryBasename(this.resolveEntryName(targetPath)));
 
     try {
       await this.runSftpOperation(session, 'upload-stream', 'mutation', async (context) => {
@@ -4418,10 +4426,7 @@ export class SftpSessionService {
     options: RemoteFileReplacementOptions,
   ): Promise<void> {
     const remoteDirectory = this.resolveParentPath(targetPath) ?? '.';
-    const temporaryPath = joinSftpPath(
-      remoteDirectory,
-      `.${this.resolveEntryName(targetPath)}.cosmosh-${Date.now()}-${randomUUID()}.tmp`,
-    );
+    const temporaryPath = joinSftpPath(remoteDirectory, buildSftpTemporaryBasename(this.resolveEntryName(targetPath)));
 
     try {
       await this.writeFile(session, temporaryPath, data, mode);
