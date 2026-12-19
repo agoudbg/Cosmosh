@@ -61,6 +61,9 @@ type TestListSftp = EventEmitter & {
 };
 
 type TestUploadSftp = EventEmitter & {
+  destroy(): void;
+  _extensions?: Record<string, string>;
+  ext_openssh_hardlink?(sourcePath: string, targetPath: string, callback: (error?: Error | null) => void): void;
   stat(targetPath: string, callback: (error: Error | null, stats?: TestSftpStats) => void): void;
   lstat: TestUploadSftp['stat'];
   writeFile(targetPath: string, data: Buffer, options: { flag: string; mode: number }, callback: () => void): void;
@@ -479,6 +482,7 @@ const createUploadSftpMock = (
     renameErrorCount?: number;
     unlinkError?: Error;
     withPosixRename?: boolean;
+    withHardlink?: boolean;
   } = {},
 ): {
   posixRenames: Array<{ sourcePath: string; targetPath: string }>;
@@ -494,6 +498,7 @@ const createUploadSftpMock = (
   const renames: Array<{ sourcePath: string; targetPath: string }> = [];
   const posixRenames: Array<{ sourcePath: string; targetPath: string }> = [];
   const sftp = new EventEmitter() as TestUploadSftp;
+  sftp.destroy = () => sftp.emit('close');
   let renameErrorCount = options.renameErrorCount ?? (options.renameError ? Number.POSITIVE_INFINITY : 0);
 
   sftp.stat = (targetPath, callback): void => {
@@ -513,6 +518,7 @@ const createUploadSftpMock = (
     sftp.createWriteStream(targetPath, { flags: writeOptions.flag, mode: writeOptions.mode }).end(data, callback);
   };
   sftp.createWriteStream = (targetPath, streamOptions): Writable => {
+    assert.equal(streamOptions.flags, 'wx');
     const chunks: Buffer[] = [];
     writes.push(targetPath);
     const stream = new Writable({
@@ -560,6 +566,19 @@ const createUploadSftpMock = (
     delete statsByPath[targetPath];
     callback(null);
   };
+  if (options.withHardlink) {
+    sftp._extensions = { 'hardlink@openssh.com': '1' };
+    sftp.ext_openssh_hardlink = (sourcePath, targetPath, callback): void => {
+      if (statsByPath[targetPath]) {
+        callback(Object.assign(new Error('Failure'), { code: 4 }));
+        return;
+      }
+      assert.ok(statsByPath[sourcePath]);
+      statsByPath[targetPath] = statsByPath[sourcePath];
+      writtenContentByPath.set(targetPath, writtenContentByPath.get(sourcePath) ?? '');
+      callback(null);
+    };
+  }
   if (options.withPosixRename) {
     sftp.ext_openssh_rename = (sourcePath, targetPath, callback): void => {
       posixRenames.push({ sourcePath, targetPath });
@@ -1171,14 +1190,183 @@ test('remote copy fails and cleans up a short file after an early source EOF', a
   const session = createTestSftpSession();
   const source = '/srv/original';
   const target = '/srv/copy';
-  const remote = createUploadSftpMock({ [source]: createTestSftpStats({ size: 8, mtime: 1_710_000_000 }) });
+  const remote = createUploadSftpMock(
+    { [source]: createTestSftpStats({ size: 8, mtime: 1_710_000_000 }) },
+    { withHardlink: true },
+  );
   session.sftp = Object.assign(remote.sftp, { createReadStream: () => Readable.from([Buffer.from('cut')]) });
   registerTestSession(service, session);
   assert.deepEqual(await service.copyEntry(session.sessionId, source, target), {
     type: 'failed',
     message: 'errors.sftp.fileReadIncomplete',
   });
-  assert.deepEqual(remote.unlinks, [target]);
+  assert.equal(remote.writes.length, 1);
+  assert.notEqual(remote.writes[0], target);
+  assert.deepEqual(remote.unlinks, remote.writes);
+});
+
+for (const withHardlink of [true, false]) {
+  for (const operation of ['upload', 'copy'] as const) {
+    test(operation + ' preserves a concurrent replacement after early EOF, hardlink=' + withHardlink, async () => {
+      const service = createTestSftpSessionService();
+      const session = createTestSftpSession();
+      const target = '/srv/report';
+      const source = '/srv/original';
+      const stats = createTestSftpStats({ size: 8, mtime: 1_710_000_000 });
+      const otherFile = createTestSftpStats({ size: 3, mtime: 1_710_000_010 });
+      const files: Record<string, TestSftpStats> = { [source]: stats };
+      const remote = createUploadSftpMock(files, {
+        withHardlink,
+        onWriteComplete: () => {
+          files[target] = otherFile;
+        },
+      });
+      const local = await createUploadableTempFile('source.txt', 'original');
+      const create = remote.sftp.createWriteStream;
+      remote.sftp.createWriteStream = (path, options) => {
+        truncateSync(local.localPath, 3);
+        return create(path, options);
+      };
+      session.sftp = Object.assign(remote.sftp, { createReadStream: () => Readable.from([Buffer.from('cut')]) });
+      registerTestSession(service, session);
+      try {
+        const result =
+          operation === 'upload'
+            ? await service.uploadFile(session.sessionId, target, local.localPath)
+            : await service.copyEntry(session.sessionId, source, target);
+        assert.deepEqual(result, { type: 'failed', message: 'errors.sftp.fileReadIncomplete' });
+        assert.equal(files[target], otherFile);
+        assert.ok(!remote.unlinks.includes(target));
+        assert.deepEqual(remote.unlinks, withHardlink ? remote.writes : []);
+        assert.deepEqual(remote.renames, []);
+      } finally {
+        await local.cleanup();
+      }
+    });
+  }
+}
+
+test('new uploads publish a complete file exclusively and preserve a racing destination', async () => {
+  const local = await createUploadableTempFile('report.txt', 'finished');
+  try {
+    for (const conflict of [false, true]) {
+      const service = createTestSftpSessionService();
+      const session = createTestSftpSession();
+      const target = '/srv/report';
+      const files: Record<string, TestSftpStats> = {};
+      const otherFile = createTestSftpStats({ size: 7, mtime: 1_710_000_010 });
+      const remote = createUploadSftpMock(files, {
+        withHardlink: true,
+        onWriteComplete: () => {
+          if (conflict) files[target] = otherFile;
+        },
+      });
+      session.sftp = remote.sftp;
+      registerTestSession(service, session);
+      const result = await service.uploadFile(session.sessionId, target, local.localPath);
+      if (conflict) {
+        assert.equal(result.type, 'failed');
+        assert.equal(result.reason, 'remote-conflict');
+        assert.equal(files[target], otherFile);
+      } else {
+        assert.equal(result.type, 'success');
+        assert.equal(remote.writtenContentByPath.get(target), 'finished');
+      }
+      assert.equal(remote.writes.length, 1);
+      assert.notEqual(remote.writes[0], target);
+      assert.deepEqual(remote.unlinks, remote.writes);
+      assert.deepEqual(remote.renames, []);
+      assert.deepEqual(Object.keys(files), [target]);
+    }
+  } finally {
+    await local.cleanup();
+  }
+});
+
+test('a server rejecting hard links still creates a new file exclusively from staged bytes', async (t) => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const target = '/srv/report';
+  const remote = createUploadSftpMock({}, { withHardlink: true });
+  const local = await createUploadableTempFile('report.txt', 'source');
+  t.after(local.cleanup);
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  remote.sftp.ext_openssh_hardlink = (_path, _target, done) => {
+    truncateSync(local.localPath, 0);
+    done(Object.assign(new Error('Operation unsupported'), { code: 8 }));
+  };
+  session.sftp = Object.assign(remote.sftp, {
+    createReadStream: (path: string) => Readable.from([Buffer.from(remote.writtenContentByPath.get(path) ?? '')]),
+  });
+  registerTestSession(service, session);
+  const result = await service.uploadFile(session.sessionId, target, local.localPath);
+  assert.equal(result.type, 'success');
+  assert.equal(remote.writtenContentByPath.get(target), 'source');
+  assert.deepEqual(remote.writes, [remote.unlinks[0], target]);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
+test('a directory rejecting hidden files still accepts an exclusive new upload', async (t) => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const target = '/incoming/report';
+  const remote = createUploadSftpMock({}, { withHardlink: true });
+  const local = await createUploadableTempFile('report.txt', 'source');
+  t.after(local.cleanup);
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  const create = remote.sftp.createWriteStream;
+  remote.sftp.createWriteStream = (path, options) =>
+    path === target
+      ? create(path, options)
+      : new Writable({ construct: (done) => done(Object.assign(new Error('Permission denied'), { code: 3 })) });
+  session.sftp = remote.sftp;
+  registerTestSession(service, session);
+  assert.equal((await service.uploadFile(session.sessionId, target, local.localPath)).type, 'success');
+  assert.equal(remote.writtenContentByPath.get(target), 'source');
+  assert.deepEqual(remote.unlinks, []);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
+test('a late staging open error after transport closure cannot escape the upload', async (t) => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remote = createUploadSftpMock({}, { withHardlink: true });
+  const local = await createUploadableTempFile('report.txt', 'source');
+  t.after(local.cleanup);
+  const pending = new Writable();
+  remote.sftp.createWriteStream = () => {
+    queueMicrotask(() => session.client.emit('close'));
+    return pending;
+  };
+  session.sftp = remote.sftp;
+  registerTestSession(service, session);
+  const result = await service.uploadFile(session.sessionId, '/srv/report', local.localPath);
+  assert.equal(result.type, 'failed');
+  assert.equal(result.operationErrorCode, SFTP_TRANSPORT_CLOSED_CODE);
+  assert.doesNotThrow(() => pending.emit('error', new Error('No response from server')));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(pending.destroyed);
+  assert.deepEqual(remote.unlinks, []);
+});
+
+test('a lost response during exclusive publication never retries the write', async (t) => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const target = '/srv/report';
+  const remote = createUploadSftpMock({}, { withHardlink: true });
+  const local = await createUploadableTempFile('report.txt', 'source');
+  t.after(local.cleanup);
+  remote.sftp.ext_openssh_hardlink = (_path, _target, done) => {
+    done(Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' }));
+  };
+  session.sftp = remote.sftp;
+  registerTestSession(service, session);
+  const result = await service.uploadFile(session.sessionId, target, local.localPath);
+  assert.equal(result.type, 'failed');
+  assert.equal(result.outcomeUnknown, true);
+  assert.equal(remote.writes.length, 1);
+  assert.ok(!remote.writes.includes(target));
+  assert.ok(!remote.unlinks.includes(target));
 });
 
 test('remote copy never unlinks a destination it could not create exclusively', async () => {
@@ -1484,7 +1672,7 @@ for (const replacing of [true, false]) {
     const session = createTestSftpSession();
     const target = '/srv/result.txt';
     const stats = createTestSftpStats({ size: 8, mtime: 1_710_000_000 });
-    const remote = createUploadSftpMock(replacing ? { [target]: stats } : {});
+    const remote = createUploadSftpMock(replacing ? { [target]: stats } : {}, { withHardlink: true });
     const source = await createUploadableTempFile('source.txt', 'original');
     const createWriteStream = remote.sftp.createWriteStream;
     remote.sftp.createWriteStream = (path, options) => {
@@ -1501,7 +1689,7 @@ for (const replacing of [true, false]) {
       assert.deepEqual(result, { type: 'failed', message: 'errors.sftp.fileReadIncomplete' });
       assert.deepEqual(remote.renames, []);
       assert.equal(remote.writes.length, 1);
-      assert.equal(remote.writes[0] === target, !replacing);
+      assert.notEqual(remote.writes[0], target);
       assert.deepEqual(remote.unlinks, remote.writes);
     } finally {
       await source.cleanup();

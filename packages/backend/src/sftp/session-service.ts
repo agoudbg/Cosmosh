@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream, createWriteStream, lstatSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -511,6 +512,8 @@ type SftpSymlinkWrapper = SFTPWrapper & {
 };
 
 type SftpOpenSshExtensions = {
+  // ssh2 exposes the hardlink method even on servers that did not negotiate it.
+  readonly _extensions?: Readonly<Record<string, string>>;
   ext_openssh_rename?(
     sourcePath: string,
     targetPath: string,
@@ -691,6 +694,15 @@ const buildSftpTemporaryBasename = (targetName: string): string => {
   const candidate = `.${targetName}${suffix}`;
   return Buffer.byteLength(candidate) <= MAX_TEMPORARY_BASENAME_BYTES ? candidate : suffix;
 };
+
+/**
+ * Places a staging file beside its final entry, including relative targets.
+ *
+ * @param targetPath Normalized remote file path.
+ * @returns Unique temporary sibling using POSIX separators.
+ */
+const buildRemoteTemporaryPath = (targetPath: string): string =>
+  POSIX_PATH.join(POSIX_PATH.dirname(targetPath), buildSftpTemporaryBasename(POSIX_PATH.basename(targetPath)));
 
 /**
  * Returns a sibling path with a Finder-like numeric suffix when the target already exists.
@@ -4015,13 +4027,13 @@ export class SftpSessionService {
   }
 
   /**
-   * Removes an incomplete remote file without masking the original transfer error.
+   * Removes a unique staging file without masking a transfer or publication result.
    *
    * @param session Live SFTP session.
-   * @param targetPath Temporary or newly created destination path.
+   * @param targetPath Temporary sibling owned by this transfer.
    * @returns Nothing.
    */
-  private async removeIncompleteRemoteFile(session: SftpLiveSession, targetPath: string): Promise<void> {
+  private async removeRemoteTemporaryFile(session: SftpLiveSession, targetPath: string): Promise<void> {
     try {
       await this.unlink(session, targetPath);
     } catch (error: unknown) {
@@ -4034,7 +4046,7 @@ export class SftpSessionService {
         : {
             name: error instanceof Error ? error.name : 'UnknownError',
           };
-      console.warn('[sftp] Failed to remove an incomplete remote file after a transfer error.', diagnostic);
+      console.warn('[sftp] Failed to remove a remote transfer staging file.', diagnostic);
     }
   }
 
@@ -4187,8 +4199,7 @@ export class SftpSessionService {
     options: RemoteFileReplacementOptions,
     transfer: SftpFileTransfer,
   ): Promise<void> {
-    const remoteDirectory = this.resolveParentPath(targetPath) ?? '.';
-    const temporaryPath = joinSftpPath(remoteDirectory, buildSftpTemporaryBasename(this.resolveEntryName(targetPath)));
+    const temporaryPath = buildRemoteTemporaryPath(targetPath);
 
     try {
       await this.runSftpOperation(session, 'upload-stream', 'mutation', async (context) => {
@@ -4198,14 +4209,15 @@ export class SftpSessionService {
       });
       await this.replaceRemoteFileFromTemp(session, temporaryPath, targetPath, options);
     } catch (error: unknown) {
-      await this.removeIncompleteRemoteFile(session, temporaryPath);
+      await this.removeRemoteTemporaryFile(session, temporaryPath);
       throw error;
     }
   }
 
   /**
-   * Creates an exclusive remote destination for an upload or copy. Only a successful
-   * open gives this operation ownership of the destination for failure cleanup.
+   * Publishes a new file without overwriting a racing destination. Only a unique
+   * temporary sibling may be unlinked. Exclusive open does not keep a public
+   * pathname bound to the same file throughout a transfer.
    *
    * @param session Live SFTP session.
    * @param targetPath New remote file path.
@@ -4219,26 +4231,88 @@ export class SftpSessionService {
     mode: number,
     source: SftpFileTransfer & { operation: 'upload-stream' | 'copy-stream'; open: () => Readable },
   ): Promise<void> {
-    let didOpenTarget = false;
+    const sftp = session.sftp as SFTPWrapper & SftpOpenSshExtensions;
+    const canLink =
+      sftp._extensions?.['hardlink@openssh.com'] === '1' && typeof sftp.ext_openssh_hardlink === 'function';
+    const temporaryPath = canLink ? buildRemoteTemporaryPath(targetPath) : undefined;
+    let openedTemporary = false;
+
+    /**
+     * Opens only a new file and streams the selected source into it.
+     *
+     * @param destination Exclusive remote path.
+     * @param input Source factory and the minimum expected number of bytes.
+     * @returns Number of bytes successfully transferred.
+     */
+    const write = async (destination: string, input: SftpFileTransfer & { open: () => Readable }): Promise<number> =>
+      this.runSftpOperation(session, source.operation, 'mutation', async (context) => {
+        const writeStream = sftp.createWriteStream(destination, { flags: 'wx', mode });
+        try {
+          // A write-only directory can reject hidden files. Know whether the
+          // staging open succeeded before consuming any bytes from the source.
+          if (destination === temporaryPath) {
+            // The operation guard already bounds this wait. Keep the error
+            // listener for ssh2's pending open callback after a disconnect.
+            await once(writeStream, 'open');
+            context.signal.throwIfAborted();
+            openedTemporary = true;
+          }
+          return await this.pipeFile(session, input.open(), writeStream, context, input);
+        } finally {
+          writeStream.destroy();
+        }
+      });
 
     try {
-      await this.runSftpOperation(session, source.operation, 'mutation', async (context) => {
-        const readStream = source.open();
-        const writeStream = session.sftp.createWriteStream(targetPath, { flags: 'wx', mode });
-        writeStream.once('open', () => {
-          didOpenTarget = true;
+      if (!temporaryPath) {
+        await write(targetPath, source);
+        return;
+      }
+
+      let stagedBytes: number | undefined;
+      try {
+        stagedBytes = await write(temporaryPath, source);
+        await this.runSftpCallbackOperation<void>(session, 'hardlink', 'mutation', (callback) => {
+          sftp.ext_openssh_hardlink(temporaryPath, targetPath, callback);
         });
-        await this.pipeFile(session, readStream, writeStream, context, source);
-      });
+      } catch (error: unknown) {
+        // Only a definite rejection of the temporary name or the link allows
+        // another attempt. Never replay a failed stream or an uncertain mutation.
+        if (isSftpOperationFailure(error) || (openedTemporary && stagedBytes === undefined)) {
+          throw error;
+        }
+        const code = this.readSftpErrorCode(error);
+        // SFTP v3 may report permission denied, generic failure or unsupported.
+        if (code !== 3 && code !== 4 && code !== 8) {
+          throw error;
+        }
+        const existing = await this.getExistingEntryStats(session, targetPath);
+        if (existing && !existing.isFile()) {
+          throw error;
+        }
+        if (existing) {
+          throw new SftpRemoteConflictError(session.t('errors.sftp.fileUploadTargetExists'));
+        }
+
+        console.warn('[sftp] Remote staging rejected. Using exclusive stream creation.', { code });
+        if (stagedBytes === undefined) {
+          await write(targetPath, source);
+        } else {
+          await write(targetPath, {
+            expectedBytes: stagedBytes,
+            open: () => sftp.createReadStream(temporaryPath, { flags: 'r' }),
+          });
+        }
+      }
     } catch (error: unknown) {
       if (source.operation === 'upload-stream' && this.isFileAlreadyExistsError(error)) {
         throw new SftpRemoteConflictError(session.t('errors.sftp.fileUploadTargetExists'));
       }
-
-      if (didOpenTarget) {
-        await this.removeIncompleteRemoteFile(session, targetPath);
-      }
       throw error;
+    } finally {
+      if (temporaryPath && openedTemporary) {
+        await this.removeRemoteTemporaryFile(session, temporaryPath);
+      }
     }
   }
 
@@ -4425,14 +4499,13 @@ export class SftpSessionService {
     mode: number,
     options: RemoteFileReplacementOptions,
   ): Promise<void> {
-    const remoteDirectory = this.resolveParentPath(targetPath) ?? '.';
-    const temporaryPath = joinSftpPath(remoteDirectory, buildSftpTemporaryBasename(this.resolveEntryName(targetPath)));
+    const temporaryPath = buildRemoteTemporaryPath(targetPath);
 
     try {
       await this.writeFile(session, temporaryPath, data, mode);
       await this.replaceRemoteFileFromTemp(session, temporaryPath, targetPath, options);
     } catch (error: unknown) {
-      await this.removeIncompleteRemoteFile(session, temporaryPath);
+      await this.removeRemoteTemporaryFile(session, temporaryPath);
       throw error;
     }
   }
