@@ -4247,6 +4247,7 @@ export class SftpSessionService {
       sftp._extensions?.['hardlink@openssh.com'] === '1' && typeof sftp.ext_openssh_hardlink === 'function';
     const temporaryPath = canLink ? buildRemoteTemporaryPath(targetPath) : undefined;
     let openedTemporary = false;
+    let openingTarget = false;
 
     /**
      * Opens only a new file and streams the selected source into it.
@@ -4257,15 +4258,16 @@ export class SftpSessionService {
      */
     const write = async (destination: string, input: SftpFileTransfer & { open: () => Readable }): Promise<number> =>
       this.runSftpOperation(session, source.operation, 'mutation', async (context) => {
+        openingTarget = destination === targetPath;
         const writeStream = sftp.createWriteStream(destination, { flags: 'wx', mode });
         try {
-          // A write-only directory can reject hidden files. Know whether the
-          // staging open succeeded before consuming any bytes from the source.
+          // Separate open failures from stream errors before consuming the source.
+          // The guard bounds the wait. Keep the error listener for ssh2's pending
+          // open callback after a disconnect.
+          await once(writeStream, 'open');
+          context.signal.throwIfAborted();
+          openingTarget = false;
           if (destination === temporaryPath) {
-            // The operation guard already bounds this wait. Keep the error
-            // listener for ssh2's pending open callback after a disconnect.
-            await once(writeStream, 'open');
-            context.signal.throwIfAborted();
             openedTemporary = true;
           }
           return await this.pipeFile(session, input.open(), writeStream, context, input);
@@ -4316,7 +4318,14 @@ export class SftpSessionService {
         }
       }
     } catch (error: unknown) {
-      if (source.operation === 'upload-stream' && this.isFileAlreadyExistsError(error)) {
+      // OpenSSH SFTP v3 can report SSH_FX_FAILURE for an exclusive-create collision.
+      // A later write failure may leave our own partial file at the same path.
+      const checkCollision = openingTarget && this.readSftpErrorCode(error) === 4;
+      if (
+        source.operation === 'upload-stream' &&
+        (this.isFileAlreadyExistsError(error) ||
+          (checkCollision && (await this.getExistingEntryStats(session, targetPath))?.isFile()))
+      ) {
         throw new SftpRemoteConflictError(session.t('errors.sftp.fileUploadTargetExists'));
       }
       throw error;

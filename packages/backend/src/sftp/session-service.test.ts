@@ -1332,6 +1332,42 @@ test('new uploads publish a complete file exclusively and preserve a racing dest
   }
 });
 
+test('a generic exclusive-open failure needs a confirmed regular file to report an upload conflict', async (t) => {
+  const local = await createUploadableTempFile('report.txt', 'source');
+  t.after(local.cleanup);
+  const target = '/incoming/report';
+  for (const scenario of ['file', 'symlink', 'missing', 'permission', 'write'] as const) {
+    const service = createTestSftpSessionService();
+    const session = createTestSftpSession();
+    const files: Record<string, TestSftpStats> = {};
+    const remote = createUploadSftpMock(files);
+    const failure = Object.assign(new Error('Failure'), { code: scenario === 'permission' ? 3 : 4 });
+    remote.sftp.createWriteStream = (path, options) => {
+      assert.equal(path, target);
+      assert.equal(options.flags, 'wx');
+      const stream = new Writable({ write: (_chunk, _encoding, done) => done(failure) });
+      queueMicrotask(() => {
+        if (scenario !== 'missing') {
+          files[target] = createTestSftpStats({
+            size: 8,
+            mtime: 1_710_000_010,
+            entryType: scenario === 'symlink' ? 'symlink' : 'file',
+          });
+        }
+        if (scenario === 'write') stream.emit('open');
+        else stream.destroy(failure);
+      });
+      return stream;
+    };
+    session.sftp = remote.sftp;
+    registerTestSession(service, session);
+    const result = await service.uploadFile(session.sessionId, target, local.localPath);
+    assert.equal(result.type, 'failed', scenario);
+    assert.equal(result.reason, scenario === 'file' ? 'remote-conflict' : undefined, scenario);
+    assert.deepEqual(remote.unlinks, []);
+  }
+});
+
 test('a server rejecting hard links still creates a new file exclusively from staged bytes', async (t) => {
   const service = createTestSftpSessionService();
   const session = createTestSftpSession();
