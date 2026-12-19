@@ -167,12 +167,14 @@ test('PortForwardSessionService rejects concurrent starts for the same rule', as
  * Runs the public rule lifecycle with an in-memory database and controlled SSH events.
  *
  * @param t Test context that restores the SSH connection boundary.
+ * @param pauseAt Optional connection phase to resume explicitly from the test.
  * @returns Service, start input and observable transport and persistence events.
  */
-const createRemoteRuleFixture = (t: TestContext) => {
+const createRemoteRuleFixture = (t: TestContext, pauseAt?: 'authentication' | 'listener') => {
   const key = Buffer.alloc(32);
   const clients: Client[] = [];
   const ended: Client[] = [];
+  const resume: Array<() => void> = [];
   const updates: Array<{ lastFailureMessage?: string | null }> = [];
   const rule = {
     id: 'remote-1',
@@ -210,7 +212,11 @@ const createRemoteRuleFixture = (t: TestContext) => {
   t.mock.method(Client.prototype, 'connect', function (this: Client) {
     clients.push(this);
     this.forwardIn = (_host, port, done) => {
-      done?.(undefined, port);
+      if (pauseAt === 'listener') {
+        resume.push(() => done?.(undefined, port));
+      } else {
+        done?.(undefined, port);
+      }
       return this;
     };
     this.unforwardIn = (_host, _port, done) => {
@@ -221,12 +227,39 @@ const createRemoteRuleFixture = (t: TestContext) => {
       ended.push(this);
       return this;
     };
-    this.emit('ready');
+    if (pauseAt === 'authentication') {
+      resume.push(() => this.emit('ready'));
+    } else {
+      this.emit('ready');
+    }
     return this;
   });
   const input = { ruleId: rule.id, locale: 'en' as const, connectTimeoutSec: 5 };
-  return { service, input, clients, ended, updates, db };
+  return { service, input, clients, ended, updates, db, resume };
 };
+
+for (const phase of ['authentication', 'listener'] as const) {
+  for (const action of ['stopRule', 'stop'] as const) {
+    test(`${action} cancels an in-flight start during ${phase}`, async (t) => {
+      const { service, input, resume, updates } = createRemoteRuleFixture(t, phase);
+      const start = service.startRule(input);
+      await setImmediate();
+      assert.equal(resume.length, 1);
+      assert.equal(service.isRuleActive(input.ruleId), true);
+      const stop = action === 'stop' ? service.stop() : service.stopRule(input.ruleId);
+      await setImmediate();
+      resume[0]();
+      await stop;
+      assert.equal((await start).type, 'failed');
+      assert.equal(service.isRuleActive(input.ruleId), false);
+      assert.equal(updates.length, action === 'stop' ? 0 : 1);
+      assert.equal(
+        updates.some((update) => 'lastFailureMessage' in update),
+        false,
+      );
+    });
+  }
+}
 
 test('late SSH errors and close events cannot stop a restarted rule', async (t) => {
   const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);

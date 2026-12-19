@@ -31,6 +31,7 @@
       "ruleIdRequired": "Rule ID is required.",
       "ruleNotFound": "Port-forwarding rule was not found.",
       "sshConnectionClosed": "SSH connection closed.",
+      "startCancelled": "Port forwarding startup was cancelled.",
       "startFailed": "Failed to start port forwarding: {reason}",
       "startFailedNoReason": "Failed to start port forwarding."
     },

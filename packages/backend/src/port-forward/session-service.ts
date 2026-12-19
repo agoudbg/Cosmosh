@@ -168,7 +168,10 @@ export class PortForwardSessionService {
 
   private readonly activeRules = new Map<string, PortForwardRuntimeState>();
 
-  private readonly startingRuleIds = new Set<string>();
+  private readonly startingRules = new Map<
+    string,
+    { controller: AbortController; result: Promise<StartPortForwardRuleResult> }
+  >();
 
   public constructor(options: {
     getDbClient: GetDbClient;
@@ -204,7 +207,7 @@ export class PortForwardSessionService {
    * Checks whether one rule has an active runtime entry.
    */
   public isRuleActive(ruleId: string): boolean {
-    return this.activeRules.has(ruleId) || this.startingRuleIds.has(ruleId);
+    return this.activeRules.has(ruleId) || this.startingRules.has(ruleId);
   }
 
   /**
@@ -215,12 +218,34 @@ export class PortForwardSessionService {
       return { type: 'active' };
     }
 
-    this.startingRuleIds.add(input.ruleId);
+    const controller = new AbortController();
+    const result = this.startRuleInternal(input, controller.signal);
+    this.startingRules.set(input.ruleId, { controller, result });
 
     try {
-      return await this.startRuleInternal(input);
+      return await result;
     } finally {
-      this.startingRuleIds.delete(input.ruleId);
+      this.startingRules.delete(input.ruleId);
+    }
+  }
+
+  /**
+   * Stops an in-flight handshake and waits for listener setup to relinquish ownership.
+   *
+   * @param ruleId Rule being stopped.
+   * @returns Resolves when the startup can no longer publish a new runtime.
+   */
+  private async cancelRuleStart(ruleId: string): Promise<void> {
+    const pending = this.startingRules.get(ruleId);
+    if (!pending) {
+      return;
+    }
+
+    pending.controller.abort();
+    try {
+      await pending.result;
+    } catch (error: unknown) {
+      console.warn('[port-forward] Rule startup failed during stop.', { ruleId, error });
     }
   }
 
@@ -228,12 +253,20 @@ export class PortForwardSessionService {
    * Performs one exclusive rule startup after the in-flight guard is acquired.
    *
    * @param input Rule startup request.
+   * @param signal Aborted by a manual stop or backend shutdown.
    * @returns Normalized startup result.
    */
-  private async startRuleInternal(input: StartPortForwardRuleInput): Promise<StartPortForwardRuleResult> {
+  private async startRuleInternal(
+    input: StartPortForwardRuleInput,
+    signal: AbortSignal,
+  ): Promise<StartPortForwardRuleResult> {
     const i18n = createI18n({ locale: input.locale, fallbackLocale: 'en' });
+    const cancelled = { type: 'failed', message: i18n.t('errors.portForward.startCancelled') } as const;
     const db = this.getDbClient();
     const rule = await this.findRule(input.ruleId);
+    if (signal.aborted) {
+      return cancelled;
+    }
     if (!rule) {
       return { type: 'not-found' };
     }
@@ -254,12 +287,21 @@ export class PortForwardSessionService {
     const openResult = await openSshClient(rule.server, {
       connectTimeoutSec: input.connectTimeoutSec,
       db,
+      signal,
       systemProxyRules: input.systemProxyRules,
       strictHostKey,
       trustedFingerprintSet: new Set(trustedKeys.map((item) => item.fingerprint)),
       credentialEncryptionKey: this.credentialEncryptionKey,
       t: i18n.t,
     });
+
+    if (signal.aborted) {
+      if (openResult.type === 'ready') {
+        openResult.lifecycleMonitor.releaseAfterClose();
+        openResult.client.end();
+      }
+      return cancelled;
+    }
 
     if (openResult.type === 'host-untrusted') {
       this.logAuditEvent({
@@ -309,6 +351,10 @@ export class PortForwardSessionService {
       startedAt: new Date(),
     };
 
+    const abortSetup = (): void => {
+      openResult.client.destroy();
+    };
+    signal.addEventListener('abort', abortSetup, { once: true });
     try {
       if (rule.type === 'local') {
         await this.startLocalRule(rule, runtimeState, i18n.t);
@@ -317,13 +363,19 @@ export class PortForwardSessionService {
       } else {
         await this.startRemoteRule(rule, runtimeState, i18n.t);
       }
+      signal.throwIfAborted();
     } catch (error: unknown) {
-      const message = this.resolveErrorMessage(error, i18n.t('errors.portForward.startFailedNoReason'));
       openResult.lifecycleMonitor.releaseAfterClose();
-      await this.disposeRuntimeState(runtimeState);
+      await this.disposeRuntimeState(runtimeState, signal.aborted ? 'transport-failure' : 'stop');
+      if (signal.aborted) {
+        return cancelled;
+      }
+      const message = this.resolveErrorMessage(error, i18n.t('errors.portForward.startFailedNoReason'));
       await this.persistStartFailure(rule.id, message);
       this.logStartFailure(rule, input.requestId, message, openResult.proxyMetadata);
       return { type: 'failed', message };
+    } finally {
+      signal.removeEventListener('abort', abortSetup);
     }
 
     this.activeRules.set(rule.id, runtimeState);
@@ -399,6 +451,7 @@ export class PortForwardSessionService {
    * Stops one active rule and keeps stopped rules idempotent.
    */
   public async stopRule(ruleId: string): Promise<StopPortForwardRuleResult> {
+    await this.cancelRuleStart(ruleId);
     const rule = await this.findRule(ruleId);
     if (!rule) {
       return { type: 'not-found' };
@@ -446,6 +499,7 @@ export class PortForwardSessionService {
    * Stops all active rules during backend shutdown.
    */
   public async stop(): Promise<void> {
+    await Promise.all(Array.from(this.startingRules.keys(), (ruleId) => this.cancelRuleStart(ruleId)));
     const entries = [...this.activeRules.values()];
     this.activeRules.clear();
     await Promise.all(entries.map((entry) => this.disposeRuntimeState(entry)));

@@ -31,6 +31,7 @@
       "ruleIdRequired": "必须提供规则编号。",
       "ruleNotFound": "未找到端口转发规则。",
       "sshConnectionClosed": "SSH 连接已关闭。",
+      "startCancelled": "已取消启动端口转发。",
       "startFailed": "启动端口转发失败：{reason}",
       "startFailedNoReason": "启动端口转发失败。"
     },
