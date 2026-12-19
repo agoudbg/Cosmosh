@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import type { Client, ClientChannel } from 'ssh2';
@@ -95,11 +96,11 @@ const createLifecycleMonitor = (
  * @returns Event-capable fake ssh2 channel.
  */
 const createFakeChannel = (operations: string[]): ClientChannel => {
-  const channel = new EventEmitter() as EventEmitter & {
-    stderr: EventEmitter;
+  const channel = new PassThrough() as PassThrough & {
+    stderr: PassThrough;
     close(): void;
   };
-  channel.stderr = new EventEmitter();
+  channel.stderr = new PassThrough();
   channel.close = (): void => {
     operations.push('channel:close');
   };
@@ -145,7 +146,7 @@ const createPrimaryClient = (
       }
       queueMicrotask(() => {
         if (loginMessageAvailable) {
-          stream.emit('data', Buffer.from(motd, 'utf8'));
+          stream.push(Buffer.from(motd, 'utf8'));
         }
       });
     },
@@ -222,12 +223,23 @@ const createEnsureContext = (
 
 const translate = ((key: string): string => key) as I18nInstance['t'];
 
-test('SshSessionService keeps the primary transport exec-free so Debian MOTD reaches the first shell', async () => {
-  const primaryOperations: string[] = [];
-  const flow: string[] = [];
-  const output: string[] = [];
-  const motd = 'Debian GNU/Linux comes with ABSOLUTELY NO WARRANTY\r\n';
-  const primaryClient = createPrimaryClient(primaryOperations, flow, motd);
+/**
+ * Opens a shell through the production handoff with only the SSH transport and bootstrap isolated.
+ *
+ * @param primaryClient SSH client providing the shell streams.
+ * @param onOutput Receiver for visible shell output.
+ * @param beforeShellOpen Optional bootstrap step for ordering assertions.
+ * @returns Shell handoff result.
+ */
+const openTestShell = (
+  primaryClient: Client,
+  onOutput: (data: string) => void,
+  beforeShellOpen: (signal: AbortSignal) => Promise<RemoteBootstrapResult> = async () => ({
+    state: 'disabled',
+    code: 'TEST',
+    message: 'complete',
+  }),
+): ReturnType<OpenShellHarness['openShell']> => {
   const serviceContext = {
     openAuthenticatedClient: async (): Promise<OpenSshClientResult> => ({
       type: 'ready',
@@ -239,7 +251,7 @@ test('SshSessionService keeps the primary transport exec-free so Debian MOTD rea
   };
   const serviceHarness = SshSessionService.prototype as unknown as OpenShellHarness;
 
-  const result = await serviceHarness.openShell.call(serviceContext, {} as SshServerWithKeychain, {
+  return serviceHarness.openShell.call(serviceContext, {} as SshServerWithKeychain, {
     cols: 120,
     rows: 32,
     term: 'xterm-256color',
@@ -248,14 +260,27 @@ test('SshSessionService keeps the primary transport exec-free so Debian MOTD rea
     enableSshCompression: false,
     trustedFingerprintSet: new Set<string>(),
     t: translate,
-    beforeShellOpen: async (signal) => {
+    beforeShellOpen,
+    onOutput,
+  });
+};
+
+test('SshSessionService keeps the primary transport exec-free so Debian MOTD reaches the first shell', async () => {
+  const primaryOperations: string[] = [];
+  const flow: string[] = [];
+  const output: string[] = [];
+  const motd = 'Debian GNU/Linux comes with ABSOLUTELY NO WARRANTY\r\n';
+  const primaryClient = createPrimaryClient(primaryOperations, flow, motd);
+  const result = await openTestShell(
+    primaryClient,
+    (data) => output.push(data),
+    async (signal) => {
       assert.equal(signal.aborted, false);
       flow.push('bootstrap:exec');
       flow.push('bootstrap:end');
       return { state: 'disabled', code: 'TEST_COMPLETE', message: 'test bootstrap complete' };
     },
-    onOutput: (data) => output.push(data),
-  });
+  );
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
@@ -266,31 +291,24 @@ test('SshSessionService keeps the primary transport exec-free so Debian MOTD rea
   assert.equal(output.join(''), motd);
 });
 
+test('SshSessionService decodes fragmented UTF-8 independently on stdout and stderr', async () => {
+  const output: string[] = [];
+  const result = await openTestShell(createPrimaryClient([], [], ''), (data) => output.push(data));
+  assert.equal(result.type, 'ready');
+  const stdout = Buffer.from('中');
+  const stderr = Buffer.from('🌍');
+  result.stream.push(stdout.subarray(0, 1));
+  result.stream.stderr.push(stderr.subarray(0, 2));
+  result.stream.push(stdout.subarray(1));
+  result.stream.stderr.push(stderr.subarray(2));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(output.join(''), '中🌍');
+});
+
 test('SshSessionService captures a shell stream close before session handoff resumes', async () => {
   const primaryClient = createPrimaryClient([], [], 'unused', true);
-  const serviceContext = {
-    openAuthenticatedClient: async (): Promise<OpenSshClientResult> => ({
-      type: 'ready',
-      client: primaryClient,
-      completionSecretValue: null,
-      lifecycleMonitor: createLifecycleMonitor(),
-      proxyMetadata: { mode: 'off', protocol: 'direct' },
-    }),
-  };
-  const serviceHarness = SshSessionService.prototype as unknown as OpenShellHarness;
-
-  const result = await serviceHarness.openShell.call(serviceContext, {} as SshServerWithKeychain, {
-    cols: 120,
-    rows: 32,
-    term: 'xterm-256color',
-    connectTimeoutSec: 15,
-    strictHostKey: true,
-    enableSshCompression: false,
-    trustedFingerprintSet: new Set<string>(),
-    t: translate,
-    beforeShellOpen: async () => ({ state: 'disabled', code: 'TEST', message: 'complete' }),
-    onOutput: (): void => undefined,
-  });
+  const result = await openTestShell(primaryClient, (): void => undefined);
 
   assert.equal(result.type, 'ready');
   if (result.type === 'ready') {

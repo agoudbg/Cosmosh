@@ -52,6 +52,7 @@ Locale behavior:
 - SSH shell creation requests `LANG=C.UTF-8` and `LC_CTYPE=C.UTF-8` through `ssh2` shell environment options, so UTF-8-aware terminal programs inherit a Unicode character type locale by default.
 - `LC_ALL` is not set, leaving remote user preferences for time, collation, and numeric formatting intact.
 - Cosmosh does not inject locale commands into the interactive shell stream. SSH servers may ignore these environment requests when their `sshd_config` does not accept them.
+- Backend decodes shell stdout and stderr independently across SSH packet boundaries. Background commands also preserve split UTF-8 characters and count the original stdout bytes against the output limit.
 
 ### Attach WebSocket
 

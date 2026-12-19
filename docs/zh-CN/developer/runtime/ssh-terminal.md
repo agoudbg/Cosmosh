@@ -52,6 +52,7 @@ Locale 行为：
 - SSH shell 创建时会通过 `ssh2` shell 环境选项请求 `LANG=C.UTF-8` 与 `LC_CTYPE=C.UTF-8`，让支持 UTF-8 的终端程序默认继承 Unicode 字符类型 locale。
 - 不设置 `LC_ALL`，以保留远端用户对时间、排序、数字格式等 locale 类别的偏好。
 - Cosmosh 不会向交互式 shell 输入流注入 locale 命令。如果 SSH 服务器的 `sshd_config` 未接受这些环境变量请求，服务器可能会忽略它们。
+- 后端分别对 shell 的标准输出和标准错误进行连续解码，保留跨 SSH 数据包传输的 UTF-8 字符。后台命令同样保留这些字符，并按标准输出的原始字节数检查输出上限。
 
 ### 附加 WebSocket
 

@@ -42,6 +42,24 @@ test('executeBoundedSshCommand returns stdout when the channel closes', async ()
   assert.equal(await executeBoundedSshCommand(client, 'printf hello'), 'hello');
 });
 
+test('executeBoundedSshCommand preserves fragmented UTF-8 at the exact stdout byte limit', async () => {
+  const text = '目录/📁\n';
+  const bytes = Buffer.from(text);
+  const { channel, wasClosed } = createFakeChannel();
+  const client = {
+    exec: (_command: string, callback: (error: Error | undefined, channel: ClientChannel) => void) => {
+      callback(undefined, channel as unknown as ClientChannel);
+      for (const byte of bytes) {
+        channel.emit('data', Buffer.from([byte]));
+      }
+      channel.emit('close');
+    },
+  } as unknown as Client;
+
+  assert.equal(await executeBoundedSshCommand(client, 'pwd', { maxOutputBytes: bytes.length }), text);
+  assert.equal(wasClosed(), false);
+});
+
 test('executeBoundedSshCommand closes channels that exceed the output budget', async () => {
   const { channel, wasClosed } = createFakeChannel();
   const client = {

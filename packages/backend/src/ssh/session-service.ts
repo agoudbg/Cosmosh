@@ -2131,15 +2131,9 @@ export class SshSessionService extends BaseTerminalSessionService<SshLiveSession
               return;
             }
 
-            stream.on('data', (chunk: Buffer | string) => {
-              const data = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-              options.onOutput(data);
-            });
-
-            stream.stderr.on('data', (chunk: Buffer | string) => {
-              const data = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-              options.onOutput(data);
-            });
+            // SSH packets can split a UTF-8 character on either stream independently.
+            stream.setEncoding('utf8').on('data', options.onOutput);
+            stream.stderr.setEncoding('utf8').on('data', options.onOutput);
 
             const streamLifecycleMonitor = createSshShellStreamLifecycleMonitor(stream);
 

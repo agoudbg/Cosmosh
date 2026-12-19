@@ -1,3 +1,5 @@
+import { StringDecoder } from 'node:string_decoder';
+
 import type { Client, ClientChannel } from 'ssh2';
 
 export const DEFAULT_SSH_EXEC_TIMEOUT_MS = 15_000;
@@ -93,21 +95,26 @@ export const executeBoundedSshCommand = async (
         }
 
         channel = openedChannel;
+        const decoder = new StringDecoder('utf8');
         channel.on('data', (chunk: Buffer | string) => {
-          const data = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-          outputBytes += Buffer.byteLength(data, 'utf8');
+          if (settled) {
+            return;
+          }
+
+          // Charge every incoming byte, including partial characters buffered by the decoder.
+          outputBytes += Buffer.byteLength(chunk);
           if (outputBytes > maxOutputBytes) {
             finish(null, true);
             return;
           }
 
-          output += data;
+          output += decoder.write(chunk);
         });
         channel.once('error', () => {
           finish(null, true);
         });
         channel.once('close', () => {
-          finish(output);
+          finish(output + decoder.end());
         });
       });
     } catch {
