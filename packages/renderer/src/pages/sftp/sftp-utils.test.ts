@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { history, redo, undo } from '@codemirror/commands';
+import { EditorState, type Transaction } from '@codemirror/state';
 import type { ApiSftpEntry } from '@cosmosh/api-contract';
 
+import { replaceSftpPreviewText, serializeSftpPreviewText, sftpPreviewLineEndings } from './sftp-preview-line-endings';
 import { isSftpTextPreviewEntry, resolveSftpPreviewLanguage } from './sftp-utils';
 
 /**
@@ -28,6 +31,96 @@ const createFileEntry = (name: string, extension = ''): ApiSftpEntry => ({
   extension,
   shellEscapedPath: `'/srv/${name}'`,
   isHidden: name.startsWith('.'),
+});
+
+/**
+ * Runs the editor's history commands against real CodeMirror transactions.
+ *
+ * @param source Initial preview text.
+ * @returns A command target that applies dispatched changes to its state.
+ */
+const createPreviewEditor = (source: string) => {
+  const editor = {
+    state: EditorState.create({ doc: source, extensions: [history(), sftpPreviewLineEndings(source)] }),
+    dispatch: (transaction: Transaction) => {
+      editor.state = transaction.state;
+    },
+  };
+  return editor;
+};
+
+test('SFTP preview edits retain the source line ending across inserts, paste and undo', () => {
+  for (const separator of ['\n', '\r\n', '\r']) {
+    const original = ['first', '第二行', ''].join(separator);
+    const editor = createPreviewEditor(original);
+    editor.dispatch(editor.state.update({ changes: { from: 0, insert: 'A\nB\r\n' } }));
+    assert.equal(editor.state.doc.lines, 5);
+    assert.equal(serializeSftpPreviewText(editor.state), 'A' + separator + 'B' + separator + original);
+    assert.ok(undo(editor));
+    assert.equal(serializeSftpPreviewText(editor.state), original);
+  }
+});
+
+test('SFTP preview keeps mixed endings on their lines through multiple edits, undo and redo', () => {
+  const original = '🌍\r\nsecond\nthird\rlast\r\n';
+  const editor = createPreviewEditor(original);
+  const { doc } = editor.state;
+  editor.dispatch(
+    editor.state.update({
+      changes: [
+        { from: 0, insert: 'new\n' },
+        { from: doc.line(1).to, to: doc.line(2).from },
+        { from: doc.line(3).to, insert: '!' },
+        { from: doc.line(4).from, insert: 'x' },
+      ],
+    }),
+  );
+  const changed = 'new\n🌍second\nthird!\rxlast\r\n';
+  assert.equal(serializeSftpPreviewText(editor.state), changed);
+  assert.ok(undo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), original);
+  assert.ok(redo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), changed);
+});
+
+test('Replacing a mixed-file newline with text leaves subsequent endings intact', () => {
+  const editor = createPreviewEditor('one\r\ntwo\nthree\rfour');
+  editor.dispatch(editor.state.update({ changes: { from: 3, to: 4, insert: ' + ' } }));
+  assert.equal(serializeSftpPreviewText(editor.state), 'one + two\nthree\rfour');
+});
+
+test('SFTP preview keeps two logical breaks when an edit brings CR and LF together', () => {
+  const original = 'a\rb\nc\r\r\n';
+  const editor = createPreviewEditor(original);
+  editor.dispatch(editor.state.update({ changes: { from: 2, to: 3 } }));
+  const saved = serializeSftpPreviewText(editor.state);
+  assert.equal(EditorState.create({ doc: saved }).doc.toString(), editor.state.doc.toString());
+  assert.equal(saved, 'a\r\n\nc\r\r\n');
+  assert.ok(undo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), original);
+});
+
+test('SFTP preview restores all mixed separators in a grouped undo', () => {
+  const original = 'a\r\n\rb\nc';
+  const editor = createPreviewEditor(original);
+  for (let index = 0; index < 2; index += 1) {
+    editor.dispatch(editor.state.update({ changes: { from: 1, to: 2 }, userEvent: 'delete.forward' }));
+  }
+  assert.equal(serializeSftpPreviewText(editor.state), 'ab\nc');
+  assert.ok(undo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), original);
+  assert.ok(redo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), 'ab\nc');
+});
+
+test('SFTP preview replaces external text using editor offsets and its incoming format', () => {
+  const original = 'a\r\nb\r\n';
+  const editor = createPreviewEditor(original);
+  const replacement = 'one\ntwo\rthree';
+  editor.dispatch(editor.state.update(replaceSftpPreviewText(editor.state, replacement)));
+  assert.equal(serializeSftpPreviewText(editor.state), replacement);
+  assert.ok(undo(editor));
+  assert.equal(serializeSftpPreviewText(editor.state), original);
 });
 
 test('SFTP text preview recognizes expanded source, config, data, and documentation extensions', () => {

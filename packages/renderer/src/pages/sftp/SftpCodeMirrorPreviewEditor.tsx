@@ -8,6 +8,7 @@ import React from 'react';
 import { CodeMirrorTextContextMenu } from '../../components/ui/codemirror-text-context-menu';
 import { createCodeMirrorSearchReplaceExtension } from '../../lib/codemirror-search';
 import { cosmoshCodeMirrorSyntaxHighlighting } from '../../lib/codemirror-syntax-theme';
+import { replaceSftpPreviewText, serializeSftpPreviewText, sftpPreviewLineEndings } from './sftp-preview-line-endings';
 
 type SftpCodeMirrorLanguageLoader = () => Promise<Extension>;
 
@@ -176,7 +177,7 @@ const createSftpEditorTheme = (): Extension =>
 /**
  * Creates the CodeMirror extension set for one SFTP preview editor instance.
  *
- * @param options Language support, readonly state, and change callback.
+ * @param options Source text, language support, readonly state, and editor callbacks.
  * @returns Extension list passed to CodeMirror state creation.
  */
 const createEditorExtensions = (options: {
@@ -184,8 +185,10 @@ const createEditorExtensions = (options: {
   onChange: (content: string) => void;
   onSave: () => void;
   readOnly: boolean;
+  source: string;
 }): Extension[] => [
   basicSetup,
+  sftpPreviewLineEndings(options.source),
   Prec.highest(
     keymap.of([
       {
@@ -208,7 +211,7 @@ const createEditorExtensions = (options: {
   editorEditableCompartment.of(EditorView.editable.of(!options.readOnly)),
   EditorView.updateListener.of((update) => {
     if (update.docChanged) {
-      options.onChange(update.state.doc.toString());
+      options.onChange(serializeSftpPreviewText(update.state));
     }
   }),
   ...(options.languageExtension ? [options.languageExtension] : []),
@@ -267,6 +270,7 @@ export const SftpCodeMirrorPreviewEditor: React.FC<SftpCodeMirrorPreviewEditorPr
             void onSaveRef.current();
           },
           readOnly: readOnlyRef.current,
+          source: valueRef.current,
         }),
         parent: containerRef.current,
       });
@@ -314,18 +318,11 @@ export const SftpCodeMirrorPreviewEditor: React.FC<SftpCodeMirrorPreviewEditorPr
       return;
     }
 
-    const currentValue = view.state.doc.toString();
-    if (currentValue === value) {
+    if (serializeSftpPreviewText(view.state) === value) {
       return;
     }
 
-    view.dispatch({
-      changes: {
-        from: 0,
-        to: currentValue.length,
-        insert: value,
-      },
-    });
+    view.dispatch(replaceSftpPreviewText(view.state, value));
   }, [value]);
 
   const getEditorView = React.useCallback((): EditorView | null => viewRef.current, []);
