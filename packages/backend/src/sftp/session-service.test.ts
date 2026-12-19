@@ -62,6 +62,8 @@ type TestListSftp = EventEmitter & {
 
 type TestUploadSftp = EventEmitter & {
   stat(targetPath: string, callback: (error: Error | null, stats?: TestSftpStats) => void): void;
+  lstat: TestUploadSftp['stat'];
+  writeFile(targetPath: string, data: Buffer, options: { flag: string; mode: number }, callback: () => void): void;
   createWriteStream(targetPath: string, options: { flags: string; mode: number }): Writable;
   rename(sourcePath: string, targetPath: string, callback: (error?: Error | null) => void): void;
   unlink(targetPath: string, callback: (error?: Error | null) => void): void;
@@ -76,6 +78,7 @@ type TestDownloadSftp = EventEmitter & {
 
 type TestLinkSftp = EventEmitter & {
   stat(targetPath: string, callback: (error: Error | null, stats?: TestSftpStats) => void): void;
+  lstat: TestLinkSftp['stat'];
   symlink(targetPath: string, linkPath: string, callback: (error?: Error | null) => void): void;
 };
 
@@ -207,12 +210,14 @@ test('legacy write reserves its path, rejects queued archive admission, and forg
   const sftp = new EventEmitter() as EventEmitter & {
     destroy(): void;
     stat(targetPath: string, callback: (error: Error | null, stats?: TestSftpStats) => void): void;
+    lstat: TestUploadSftp['lstat'];
   };
   sftp.destroy = (): void => undefined;
   sftp.stat = (targetPath, callback): void => {
     statPaths.push(targetPath);
     pendingStats.push(callback);
   };
+  sftp.lstat = sftp.stat;
   session.sftp = sftp;
   registerTestSession(service, session);
 
@@ -461,11 +466,14 @@ const createDownloadSftpMock = (remotePath: string, content: Buffer): TestDownlo
  * Creates an SFTP stream mock that records upload replacement behavior.
  *
  * @param statsByPath Initial remote stats keyed by path.
+ * @param options Remote write hooks and simulated server capabilities or failures.
  * @returns Mock SFTP wrapper and operation log.
  */
 const createUploadSftpMock = (
   statsByPath: Record<string, TestSftpStats>,
   options: {
+    onWriteComplete?: () => void;
+    onPosixRenameError?: () => void;
     posixRenameError?: Error;
     renameError?: Error;
     renameErrorCount?: number;
@@ -499,6 +507,11 @@ const createUploadSftpMock = (
 
     callback(null, stats);
   };
+  sftp.lstat = sftp.stat;
+  sftp.writeFile = (targetPath, data, writeOptions, callback): void => {
+    assert.equal(writeOptions.flag, 'wx');
+    sftp.createWriteStream(targetPath, { flags: writeOptions.flag, mode: writeOptions.mode }).end(data, callback);
+  };
   sftp.createWriteStream = (targetPath, streamOptions): Writable => {
     const chunks: Buffer[] = [];
     writes.push(targetPath);
@@ -515,6 +528,7 @@ const createUploadSftpMock = (
           mtime: 1_710_000_010,
         });
         statsByPath[targetPath].mode = 0o100000 | streamOptions.mode;
+        options.onWriteComplete?.();
         callback();
       },
     });
@@ -548,6 +562,7 @@ const createUploadSftpMock = (
     sftp.ext_openssh_rename = (sourcePath, targetPath, callback): void => {
       posixRenames.push({ sourcePath, targetPath });
       if (options.posixRenameError) {
+        options.onPosixRenameError?.();
         callback(options.posixRenameError);
         return;
       }
@@ -590,6 +605,7 @@ const createLinkSftpMock = (
 
     callback(null, createTestSftpStats({ size: 1, mtime: 1_710_000_000 }));
   };
+  sftp.lstat = sftp.stat;
   sftp.symlink = (targetPath, linkPath, callback): void => {
     symlinks.push({ targetPath, linkPath });
     occupiedPaths.add(linkPath);
@@ -949,6 +965,31 @@ test('SftpSessionService runBatchOperation creates symlinks with copy-style conf
       status: 'success',
     },
   ]);
+});
+
+test('a dangling symlink still occupies its name when choosing a copy or link destination', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const link = createLinkSftpMock([]);
+  const originalLstat = link.sftp.lstat;
+  link.sftp.lstat = (entryPath, callback) => {
+    if (entryPath === '/target/app.log') {
+      callback(null, createTestSftpStats({ entryType: 'symlink', size: 8, mtime: 1_710_000_000 }));
+      return;
+    }
+    originalLstat(entryPath, callback);
+  };
+  session.sftp = link.sftp;
+  registerTestSession(service, session);
+
+  const result = await service.runBatchOperation(session.sessionId, {
+    operation: 'link',
+    targetDirectoryPath: '/target',
+    entries: [{ path: '/source/app.log', type: 'file' }],
+  });
+  assert.equal(result.type, 'success');
+  assert.equal(result.completedCount, 1);
+  assert.deepEqual(link.symlinks, [{ targetPath: '/source/app.log', linkPath: '/target/app copy.log' }]);
 });
 
 test('SftpSessionService runBatchOperation requires a target directory for link operations', async () => {
@@ -1327,6 +1368,93 @@ test('SftpSessionService uploadFile falls back when servers reject overwrite ren
   }
 });
 
+for (const scenario of [
+  { operation: 'upload', rename: 'POSIX', change: 'mtime' },
+  { operation: 'upload', rename: 'ordinary', change: 'mtime' },
+  { operation: 'preview', rename: 'POSIX', change: 'deletion' },
+  { operation: 'preview', rename: 'fallback', change: 'size' },
+] as const) {
+  test(`${scenario.operation} checks for conflicts before ${scenario.rename} rename (${scenario.change})`, async () => {
+    const service = createTestSftpSessionService();
+    const session = createTestSftpSession();
+    const remotePath = '/var/www/config.txt';
+    const mtime = 1_710_000_000;
+    const snapshot = { size: 12, modifiedAt: new Date(mtime * 1000).toISOString() };
+    const remote: Record<string, TestSftpStats> = { [remotePath]: createTestSftpStats({ size: 12, mtime }) };
+    const fallback = scenario.rename === 'fallback';
+    const upload = createUploadSftpMock(remote, {
+      withPosixRename: scenario.rename !== 'ordinary',
+      posixRenameError: fallback ? new Error('Unsupported') : undefined,
+      onPosixRenameError: () => {
+        remote[remotePath] = createTestSftpStats({ size: 20, mtime });
+      },
+      onWriteComplete: () => {
+        if (scenario.change === 'deletion') {
+          delete remote[remotePath];
+        } else if (scenario.change === 'mtime') {
+          remote[remotePath] = createTestSftpStats({ size: 12, mtime: mtime + 1 });
+        }
+      },
+    });
+    session.sftp = upload.sftp;
+    registerTestSession(service, session);
+
+    const file = scenario.operation === 'upload' ? await createUploadableTempFile('config.txt', 'local edits') : null;
+    try {
+      const result = file
+        ? await service.uploadFile(session.sessionId, remotePath, file.localPath, snapshot)
+        : await service.writeTextFile(session.sessionId, remotePath, 'local edits', snapshot);
+      assert.deepEqual(result, {
+        type: 'failed',
+        message: 'errors.sftp.fileUploadRemoteChanged',
+        reason: 'remote-conflict',
+      });
+      assert.equal(upload.posixRenames.length, fallback ? 1 : 0);
+      assert.deepEqual(upload.renames, []);
+      assert.equal(upload.writes.length, 1);
+      assert.deepEqual(upload.unlinks, upload.writes);
+    } finally {
+      await file?.cleanup();
+    }
+  });
+}
+
+test('explicit overwrite never replaces a symbolic link to a regular file', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/var/www/current.txt';
+  const mtime = 1_710_000_000;
+  const upload = createUploadSftpMock({ [remotePath]: createTestSftpStats({ size: 12, mtime }) });
+  upload.sftp.lstat = (_targetPath, callback) => {
+    callback(null, createTestSftpStats({ entryType: 'symlink', size: 12, mtime }));
+  };
+  session.sftp = upload.sftp;
+  registerTestSession(service, session);
+  const file = await createUploadableTempFile('current.txt', 'local edits');
+  const snapshot = { size: 12, modifiedAt: new Date(mtime * 1000).toISOString() };
+  const unsupported = { type: 'failed', message: 'errors.sftp.fileUploadUnsupported' };
+
+  try {
+    assert.deepEqual(
+      await service.uploadFile(session.sessionId, remotePath, file.localPath, snapshot, {
+        overwrite: true,
+      }),
+      unsupported,
+    );
+    assert.deepEqual(
+      await service.writeTextFile(session.sessionId, remotePath, 'new', snapshot, {
+        overwrite: true,
+      }),
+      unsupported,
+    );
+    assert.deepEqual(upload.writes, []);
+    assert.deepEqual(upload.renames, []);
+    assert.deepEqual(upload.unlinks, []);
+  } finally {
+    await file.cleanup();
+  }
+});
+
 test('SftpSessionService uploadFile blocks fallback replacement if remote changed after first rename failure', async () => {
   const service = createTestSftpSessionService();
   const session = createTestSftpSession();
@@ -1348,16 +1476,15 @@ test('SftpSessionService uploadFile blocks fallback replacement if remote change
 
   try {
     const originalStat = uploadSftp.sftp.stat;
-    let statCallCount = 0;
     uploadSftp.sftp.stat = (targetPath, callback): void => {
-      statCallCount += 1;
-      if (targetPath === remotePath && statCallCount >= 2) {
+      if (targetPath === remotePath && uploadSftp.renames.length > 0) {
         callback(null, createTestSftpStats({ size: 13, mtime: 1_710_000_001 }));
         return;
       }
 
       originalStat(targetPath, callback);
     };
+    uploadSftp.sftp.lstat = uploadSftp.sftp.stat;
 
     const result = await service.uploadFile(session.sessionId, remotePath, uploadableFile.localPath, {
       size: 12,

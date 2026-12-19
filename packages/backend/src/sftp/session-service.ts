@@ -1370,7 +1370,7 @@ export class SftpSessionService {
     }
 
     try {
-      const targetStats = await this.stat(session, normalizedPath);
+      const targetStats = await this.lstat(session, normalizedPath);
       if (!targetStats.isFile()) {
         return {
           type: 'failed',
@@ -1597,15 +1597,7 @@ export class SftpSessionService {
     }
 
     try {
-      let targetStats: Stats | undefined;
-      try {
-        targetStats = await this.stat(session, normalizedPath);
-      } catch (error: unknown) {
-        if (!this.isNoSuchFileError(error)) {
-          throw error;
-        }
-      }
-
+      const targetStats = await this.getExistingEntryStats(session, normalizedPath);
       if (targetStats) {
         if (!targetStats.isFile()) {
           return {
@@ -3938,20 +3930,26 @@ export class SftpSessionService {
   }
 
   /**
-   * Rechecks the opened-file conflict guard immediately before non-atomic fallback replacement.
+   * Rechecks the directory entry that rename or unlink will replace, without following symlinks.
    *
    * @param session Live SFTP session.
    * @param targetPath Remote file path.
-   * @param expectedRemoteSnapshot Remote metadata captured when the file was opened.
+   * @param expectedRemoteSnapshot Opened file metadata, omitted only after explicit overwrite confirmation.
    * @returns Nothing.
    */
-  private async assertRemoteSnapshotStillMatches(
+  private async assertRemoteReplacementAllowed(
     session: SftpLiveSession,
     targetPath: string,
-    expectedRemoteSnapshot: UploadSftpFileConflictSnapshot,
+    expectedRemoteSnapshot?: UploadSftpFileConflictSnapshot,
   ): Promise<void> {
-    const currentStats = await this.stat(session, targetPath);
-    if (!currentStats.isFile() || !this.doesRemoteSnapshotMatch(currentStats, expectedRemoteSnapshot)) {
+    const currentStats = await this.getExistingEntryStats(session, targetPath);
+    if (currentStats && !currentStats.isFile()) {
+      throw new Error(session.t('errors.sftp.fileUploadUnsupported'));
+    }
+    if (
+      expectedRemoteSnapshot &&
+      (!currentStats || !this.doesRemoteSnapshotMatch(currentStats, expectedRemoteSnapshot))
+    ) {
       throw new SftpRemoteConflictError(session.t('errors.sftp.fileUploadRemoteChanged'));
     }
   }
@@ -3962,7 +3960,7 @@ export class SftpSessionService {
    * @param session Live SFTP session.
    * @param temporaryPath Uploaded remote temp file path.
    * @param targetPath Remote target file path.
-   * @param expectedRemoteSnapshot Remote metadata captured when the file was opened.
+   * @param options Conflict policy for the opened file.
    * @returns Nothing.
    */
   private async replaceRemoteFileFromTemp(
@@ -3971,6 +3969,8 @@ export class SftpSessionService {
     targetPath: string,
     options: RemoteFileReplacementOptions,
   ): Promise<void> {
+    // Other clients can change the target while we stage the file or attempt a different rename method.
+    await this.assertRemoteReplacementAllowed(session, targetPath, options.expectedRemoteSnapshot);
     try {
       if (await this.tryOpenSshPosixRename(session, temporaryPath, targetPath)) {
         return;
@@ -3981,6 +3981,7 @@ export class SftpSessionService {
       }
 
       // Fall through to portable replacement; not every server accepts the OpenSSH extension for all paths.
+      await this.assertRemoteReplacementAllowed(session, targetPath, options.expectedRemoteSnapshot);
     }
 
     try {
@@ -3991,9 +3992,7 @@ export class SftpSessionService {
         throw renameError;
       }
 
-      if (options.expectedRemoteSnapshot) {
-        await this.assertRemoteSnapshotStillMatches(session, targetPath, options.expectedRemoteSnapshot);
-      }
+      await this.assertRemoteReplacementAllowed(session, targetPath, options.expectedRemoteSnapshot);
       await this.unlink(session, targetPath);
       try {
         await this.rename(session, temporaryPath, targetPath);
@@ -4031,19 +4030,18 @@ export class SftpSessionService {
   }
 
   /**
-   * Detects path existence without hiding transport or timeout failures.
+   * Inspects the entry itself so even a dangling symlink occupies its destination name.
    *
    * @param session Live SFTP session.
    * @param targetPath Remote path to inspect.
-   * @returns Whether the remote path exists.
+   * @returns Entry metadata or undefined for a missing path. Other failures propagate.
    */
-  private async pathExists(session: SftpLiveSession, targetPath: string): Promise<boolean> {
+  private async getExistingEntryStats(session: SftpLiveSession, targetPath: string): Promise<Stats | undefined> {
     try {
-      await this.stat(session, targetPath);
-      return true;
+      return await this.lstat(session, targetPath);
     } catch (error: unknown) {
       if (this.isNoSuchFileError(error)) {
-        return false;
+        return undefined;
       }
 
       throw error;
@@ -4061,7 +4059,7 @@ export class SftpSessionService {
   private async resolveAvailableCopyPath(session: SftpLiveSession, targetPath: string): Promise<string> {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const candidatePath = buildSftpCopyTargetCandidate(targetPath, attempt);
-      if (!(await this.pathExists(session, candidatePath))) {
+      if (!(await this.getExistingEntryStats(session, candidatePath))) {
         return candidatePath;
       }
     }

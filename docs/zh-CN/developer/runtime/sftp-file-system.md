@@ -213,7 +213,7 @@ Renderer 会保留完整的筛选/排序条目数组和扁平化展开树顺序�
 
 - 所有写请求都作用于当前活动 SFTP 会话，并使用 POSIX 风格路径。
 - 创建空文件使用独占写语义，不覆盖已有远程文件。
-- 目录复制是递归操作。当请求的目标已存在时，backend 会选择 `copy`、`copy 2` 等后缀。
+- 目录复制是递归操作。当请求的目标已存在时，后端会选择 `copy`、`copy 2` 等后缀。失效的符号链接也会占用名称。
 - 不允许将目录复制到自身或其子目录中。
 - 不允许将目录移动到自身或其子目录中；backend 会在发起远程 rename 前拒绝该请求。
 - 批量 `link` 会在目标目录中创建指向源远程绝对路径的绝对符号链接。链接名称使用源 basename，冲突时沿用复制操作的 `copy`、`copy 2` 等后缀策略。
@@ -236,9 +236,11 @@ Renderer 会保留完整的筛选/排序条目数组和扁平化展开树顺序�
 - CodeMirror 预览内的键盘快捷键会保留在编辑器作用域内，包括 `Ctrl`/`Cmd+S` 保存与 `Ctrl`/`Cmd+F` 查找/替换。它的右键菜单使用共享的 Cosmosh 文本编辑菜单表面，提供撤销、重做、查找/替换、剪切、复制、粘贴和全选。查找/替换面板使用 renderer 可复用的 `SearchReplacePanel`；只读预览仍保留查找能力，并以只读状态呈现替换控制。由于预览窗格通常是狭窄的侧栏，面板采用 CodeMirror 适配器的 `docked-bottom` 放置方式：以全宽横条固定在编辑器底边并参与布局流，因此控件不会因窗格宽度被裁剪，预览内容向上让位而不是被浮动浮层遮挡；窗格宽度低于 480px 时面板折叠为堆叠布局（查找输入框与关闭按钮、替换输入框与其操作、查找选项各一行）。SFTP 页面级文件列表快捷键和全局兜底右键菜单必须忽略来自编辑器、文本输入或 contenteditable 目标的事件。
 - 未保存的 CodeMirror 预览编辑会阻止那些会隐藏或替换当前预览的选择切换和工具栏侧栏模式切换。打开另一个 SFTP 连接等硬运行时重置仍会清除标签页内预览状态，因为原远程会话上下文已经不再有效。
 - 默认打开或打开方式动作成功后，main 会为该临时文件启动防抖监听，并且只向拥有该监听的 renderer webContents 推送变更事件。Renderer 对每个远程路径只保留一个待处理上传提示，因此编辑器连续保存事件会合并到一次提示，直到用户上传或忽略。
-- 用户接受上传提示后，会加入一个并发`上传`任务。上传请求携带打开远程文件时的 `size` 与 `modifiedAt`；backend 写入前会将这些值与当前远程 `stat` 比较。不一致时，backend 返回 `SFTP_UPLOAD_CONFLICT`，且这次请求不会覆盖远程文件。
+- 用户接受上传提示后，渲染进程会提交一个可并发执行的`上传`任务，携带打开远程文件时的 `size` 与 `modifiedAt` 快照。
 - Renderer 收到 `SFTP_UPLOAD_CONFLICT` 后，会让同一个上传任务继续运行，并打开第二个确认弹窗询问是否覆盖远程更改。取消该弹窗会跳过上传；确认后会用 `overwrite: true` 重试同一次上传，显式绕过打开时快照检查，但仍要求远程目标是普通文件、本地路径来自已校验的 Cosmosh 临时文件。
-- 上传成功会先写入目标目录中的远程临时文件，再替换原文件。Backend 会优先使用 OpenSSH POSIX rename 扩展；服务器支持时回退到普通 SFTP rename；非覆盖上传只有在再次复检远程 `size`/`modifiedAt` 冲突守卫通过后，才使用 `unlink` + `rename` 兼容路径。显式覆盖上传会跳过该复检，因为用户已经确认冲突。随后 renderer 刷新可见目录，并用上传响应和刷新后的列表更新该监听文件的远程快照。忽略提示只会清除当前待处理变更，不会停止监听，因此后续本地保存仍可再次提示。
+- 上传到已有文件和保存预览内容时，后端先将内容写入同一目录中的临时文件。写入前和替换前都会通过 `lstat` 检查目标条目。使用快照保存时，如果目标的大小或修改时间发生变化，或者目标在写入期间被删除，后端会返回 `SFTP_UPLOAD_CONFLICT`。显式确认覆盖仅跳过快照比较。即使符号链接指向普通文件，后端也会拒绝替换该链接。
+- 后端优先使用 OpenSSH POSIX rename。扩展调用失败后改用普通 rename 时，以及执行 `unlink` + `rename` 兼容流程前，后端都会再次检查目标。大小和修改时间均未变化的并发编辑，以及最后一次检查与远程操作之间发生的变更，仍可能无法检测。
+- 上传成功后，渲染进程刷新可见目录，并用上传响应和刷新后的列表更新监听文件的远程快照。忽略提示只会清除当前待处理变更，文件监听会继续运行，后续本地保存仍可触发提示。
 - 在 Windows 上，`打开方式...` 是没有二级菜单的普通菜单项，会先通过隐藏 PowerShell 进程调用 shell `openas` verb。Main 将内核所有的 `\\?\GLOBALROOT\SystemRoot\System32` 命名空间解析为 canonical System32 目录，再分别确认 PowerShell 主路径与 rundll32/shell32 fallback 是该真实、非符号链接目录内的普通文件；继承的 `SystemRoot`、`WINDIR`、PATH 与 CWD 都不能选择这些命令。打开文件前，可信 PowerShell 会通过 `Environment.SpecialFolder` API 查询 Program Files、Common Files、ProgramData 与用户 profile 路径；main 校验有大小上限的输出，并据此补充已注册 Shell handler 所需的子进程环境。子进程使用 canonical System32 作为 CWD、设置 `shell: false`，并继续省略 PATH、PATHEXT、ComSpec 或 PowerShell module 查找变量。已校验的临时文件路径会通过子进程环境变量传入，以避开 PowerShell 参数解析边界问题。当 PowerShell 不可用、known-folder 查询失败或 PowerShell shell verb 被拒绝时，main 会调用独立校验的 rundll32/shell32 fallback；如果 known-folder 查询已经成功，fallback 会复用补充后的环境，否则只使用 canonical system-root 变量和已校验目标路径组成的最小环境。在 macOS 上，`打开方式...` 是由 `packages/main/resources/helpers` 中的 NSWorkspace helper 填充的二级菜单；`prebuild` 会在 macOS 上编译 helper 二进制。打包运行只接受 `process.resourcesPath/helpers` 内真实且可执行的 helper，缺失时会 fail closed；只有未打包开发态可以回退到仓库二进制或 Swift 源码。Linux 不渲染打开方式动作。
 - 操作成功后会使当前目录缓存失效，并在后台重新校验可见列表；在服务器结果返回前保留当前列表、过滤条件与选择状态。
 
