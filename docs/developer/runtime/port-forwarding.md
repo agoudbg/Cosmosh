@@ -65,7 +65,7 @@ flowchart TD
 
 `PortForwardSessionService` owns all active sockets, SSH clients, channels, and remote-forward listeners. Backend shutdown calls `stop()` and closes every active runtime entry.
 
-Unexpected SSH close/error cleanup is best-effort: runtime resources are removed first, and a failure to persist the final stopped/error metadata is logged without surfacing as an unhandled rejection that terminates the backend.
+SSH error and close handlers act only on the runtime that registered them. A delayed event from an old client cannot stop a restarted rule. A failed transport skips remote listener cancellation and releases the local resources directly. If cancellation fails during an explicit stop, the backend logs the error and continues cleanup. A failure to persist the final metadata is also logged.
 
 Explicit stop removes the runtime registry entry before closing SSH/listener resources, so transport close events cannot re-enter the unexpected-close path and dispose the same rule twice.
 

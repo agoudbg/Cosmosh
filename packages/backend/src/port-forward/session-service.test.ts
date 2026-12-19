@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
 import type { PrismaClient } from '@prisma/client';
 import { Client, type ClientCallback, type ClientChannel } from 'ssh2';
 
 import type { AuditEventService } from '../audit/service.js';
+import { encryptSensitiveValue } from '../ssh/crypto.js';
 import { PortForwardSessionService } from './session-service.js';
 
 /**
@@ -163,114 +163,135 @@ test('PortForwardSessionService rejects concurrent starts for the same rule', as
   assert.equal(service.isRuleActive(input.ruleId), false);
 });
 
-test('PortForwardSessionService contains unexpected-close persistence failures', async () => {
-  const dbClient = {
-    portForwardRule: {
-      update: async () => {
-        throw new Error('database unavailable');
-      },
-    },
-  } as unknown as PrismaClient;
-  const auditEventService = {
-    logEvent: async () => null,
-  } as unknown as AuditEventService;
-  const service = new PortForwardSessionService({
-    getDbClient: () => dbClient,
-    auditEventService,
-    credentialEncryptionKey: Buffer.alloc(32),
-  });
-  const fakeClient = new EventEmitter() as unknown as Client;
-  let clientEnded = false;
-  Object.assign(fakeClient, {
-    end: () => {
-      clientEnded = true;
-    },
-  });
-  const testService = service as unknown as {
-    activeRules: Map<string, unknown>;
-    handleUnexpectedClose: (ruleId: string, message: string) => Promise<void>;
-  };
-  testService.activeRules.set('rule-1', {
-    ruleId: 'rule-1',
-    client: fakeClient,
-    localServer: null,
-    localSockets: new Set(),
-    channels: new Set(),
-    remoteSockets: new Set(),
-    activeConnectionCount: 0,
-    startedAt: new Date(),
-  });
-
-  const originalConsoleError = console.error;
-  const loggedErrors: unknown[][] = [];
-  console.error = (...args: unknown[]) => {
-    loggedErrors.push(args);
-  };
-
-  try {
-    await testService.handleUnexpectedClose('rule-1', 'connection lost');
-  } finally {
-    console.error = originalConsoleError;
-  }
-
-  assert.equal(testService.activeRules.has('rule-1'), false);
-  assert.equal(clientEnded, true);
-  assert.equal(loggedErrors.length, 1);
-});
-
-test('PortForwardSessionService removes active ownership before stopping transport', async () => {
-  const now = new Date();
+/**
+ * Runs the public rule lifecycle with an in-memory database and controlled SSH events.
+ *
+ * @param t Test context that restores the SSH connection boundary.
+ * @returns Service, start input and observable transport and persistence events.
+ */
+const createRemoteRuleFixture = (t: TestContext) => {
+  const key = Buffer.alloc(32);
+  const clients: Client[] = [];
+  const ended: Client[] = [];
+  const updates: Array<{ lastFailureMessage?: string | null }> = [];
   const rule = {
-    id: 'rule-1',
-    name: 'Local web',
-    type: 'local' as const,
-    serverId: 'server-1',
-    server: {
-      name: 'Server',
-      keychain: {},
-    },
-    localBindHost: '127.0.0.1',
-    localBindPort: 8080,
-    remoteBindHost: null,
-    remoteBindPort: null,
+    id: 'remote-1',
+    name: 'Remote web',
+    type: 'remote',
+    remoteBindHost: '127.0.0.1',
+    remoteBindPort: 8080,
     targetHost: '127.0.0.1',
     targetPort: 80,
-    note: null,
-    lastStartedAt: now,
-    lastStoppedAt: now,
-    lastFailureMessage: null,
-    createdAt: now,
-    updatedAt: now,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    server: {
+      name: 'Server',
+      host: '127.0.0.1',
+      port: 22,
+      proxyMode: 'off',
+      keychain: { authType: 'password', passwordEncrypted: encryptSensitiveValue('fixture', key) },
+    },
   };
-  const dbClient = {
+  const db = {
+    sshKnownHost: { findMany: async () => [] },
     portForwardRule: {
       findUnique: async () => rule,
-      update: async () => rule,
+      update: async ({ data }: { data: { lastFailureMessage?: string | null } }) => {
+        updates.push(data);
+        return { ...rule, ...data };
+      },
     },
-  } as unknown as PrismaClient;
-  const auditEventService = {
-    logEvent: async () => null,
-  } as unknown as AuditEventService;
+  };
   const service = new PortForwardSessionService({
-    getDbClient: () => dbClient,
-    auditEventService,
-    credentialEncryptionKey: Buffer.alloc(32),
+    getDbClient: () => db as unknown as PrismaClient,
+    auditEventService: { logEvent: async () => null } as unknown as AuditEventService,
+    credentialEncryptionKey: key,
   });
-  const testService = service as unknown as {
-    activeRules: Map<string, unknown>;
-    disposeRuntimeState: (runtimeState: unknown) => Promise<void>;
-  };
-  const runtimeState = {
-    ruleId: rule.id,
-  };
-  testService.activeRules.set(rule.id, runtimeState);
-  let wasActiveDuringDispose = true;
-  testService.disposeRuntimeState = async () => {
-    wasActiveDuringDispose = testService.activeRules.has(rule.id);
-  };
+  t.mock.method(Client.prototype, 'connect', function (this: Client) {
+    clients.push(this);
+    this.forwardIn = (_host, port, done) => {
+      done?.(undefined, port);
+      return this;
+    };
+    this.unforwardIn = (_host, _port, done) => {
+      done?.();
+      return this;
+    };
+    this.end = () => {
+      ended.push(this);
+      return this;
+    };
+    this.emit('ready');
+    return this;
+  });
+  const input = { ruleId: rule.id, locale: 'en' as const, connectTimeoutSec: 5 };
+  return { service, input, clients, ended, updates, db };
+};
 
-  const result = await service.stopRule(rule.id);
+test('late SSH errors and close events cannot stop a restarted rule', async (t) => {
+  const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  assert.equal((await service.stopRule(input.ruleId)).type, 'success');
+  assert.equal((await service.startRule(input)).type, 'success');
+  clients[0].emit('error', new Error('previous transport'));
+  clients[0].emit('close');
+  await setImmediate();
+  assert.equal(service.isRuleActive(input.ruleId), true);
+  assert.deepEqual(ended, [clients[0]]);
+  assert.equal(updates.length, 3);
+  await service.stop();
+  assert.deepEqual(ended, clients);
+});
 
-  assert.equal(result.type, 'success');
-  assert.equal(wasActiveDuringDispose, false);
+test('an unexpected SSH close completes remote forwarding cleanup without a live transport', async (t) => {
+  const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  clients[0].unforwardIn = Client.prototype.unforwardIn;
+  clients[0].emit('close');
+  await setImmediate();
+  assert.equal(service.isRuleActive(input.ruleId), false);
+  assert.deepEqual(ended, clients);
+  assert.ok(updates.at(-1)?.lastFailureMessage);
+});
+
+test('PortForwardSessionService contains unexpected-close persistence failures', async (t) => {
+  const { service, input, clients, ended, db } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  db.portForwardRule.update = async () => {
+    throw new Error('database unavailable');
+  };
+  const logged = t.mock.method(console, 'error', () => undefined);
+  clients[0].emit('error', new Error('connection lost'));
+  await setImmediate();
+  assert.equal(service.isRuleActive(input.ruleId), false);
+  assert.deepEqual(ended, clients);
+  assert.equal(logged.mock.callCount(), 1);
+});
+
+test('PortForwardSessionService removes active ownership before stopping transport', async (t) => {
+  const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  let activeDuringStop = true;
+  clients[0].unforwardIn = (_host, _port, done) => {
+    activeDuringStop = service.isRuleActive(input.ruleId);
+    clients[0].emit('close');
+    done?.();
+    return clients[0];
+  };
+  assert.equal((await service.stopRule(input.ruleId)).type, 'success');
+  assert.equal(activeDuringStop, false);
+  assert.deepEqual(ended, clients);
+  assert.equal(updates.length, 2);
+});
+
+test('an SSH disconnect during explicit remote stop does not interrupt cleanup', async (t) => {
+  const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  clients[0].unforwardIn = Client.prototype.unforwardIn;
+  const logged = t.mock.method(console, 'warn', () => undefined);
+  assert.equal((await service.stopRule(input.ruleId)).type, 'success');
+  assert.equal(service.isRuleActive(input.ruleId), false);
+  assert.deepEqual(ended, clients);
+  assert.equal(updates.length, 2);
+  assert.equal(logged.mock.callCount(), 1);
 });

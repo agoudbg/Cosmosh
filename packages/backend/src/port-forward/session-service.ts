@@ -353,11 +353,11 @@ export class PortForwardSessionService {
     }
 
     const handleClientClose = (): void => {
-      void this.handleUnexpectedClose(rule.id, i18n.t('errors.portForward.sshConnectionClosed'));
+      void this.handleUnexpectedClose(runtimeState, i18n.t('errors.portForward.sshConnectionClosed'));
     };
 
     const handleClientError = (error: Error): void => {
-      void this.handleUnexpectedClose(rule.id, error.message);
+      void this.handleUnexpectedClose(runtimeState, error.message);
     };
 
     openResult.client.on('close', handleClientClose);
@@ -369,7 +369,7 @@ export class PortForwardSessionService {
       guardedClientError?.message ??
       (openResult.lifecycleMonitor.isClosed() ? i18n.t('errors.portForward.sshConnectionClosed') : null);
     if (guardedFailureMessage) {
-      await this.handleUnexpectedClose(rule.id, guardedFailureMessage);
+      await this.handleUnexpectedClose(runtimeState, guardedFailureMessage);
       this.logStartFailure(rule, input.requestId, guardedFailureMessage, openResult.proxyMetadata);
       return { type: 'failed', message: guardedFailureMessage };
     }
@@ -790,19 +790,33 @@ export class PortForwardSessionService {
     });
   }
 
-  private async unforwardIn(client: Client, host: string, port: number): Promise<void> {
-    await new Promise<void>((resolve) => {
-      client.unforwardIn(host, port, () => resolve());
-    });
-  }
-
-  private async disposeRuntimeState(runtimeState: PortForwardRuntimeState): Promise<void> {
+  /**
+   * Releases rule resources even when the SSH server can no longer acknowledge cancellation.
+   *
+   * @param runtimeState Runtime being stopped.
+   * @param reason A broken transport cannot cancel its remote listener explicitly.
+   * @returns Resolves after local sockets, channels and listeners have been released.
+   */
+  private async disposeRuntimeState(
+    runtimeState: PortForwardRuntimeState,
+    reason: 'stop' | 'transport-failure' = 'stop',
+  ): Promise<void> {
     if (runtimeState.tcpConnectionListener) {
       runtimeState.client.off('tcp connection', runtimeState.tcpConnectionListener);
     }
 
-    if (runtimeState.boundHost && runtimeState.boundPort && !runtimeState.localServer) {
-      await this.unforwardIn(runtimeState.client, runtimeState.boundHost, runtimeState.boundPort);
+    const { boundHost, boundPort } = runtimeState;
+    if (reason === 'stop' && boundHost && boundPort && !runtimeState.localServer) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          runtimeState.client.unforwardIn(boundHost, boundPort, (error) => (error ? reject(error) : resolve()));
+        });
+      } catch (error: unknown) {
+        console.warn('[port-forward] Failed to cancel the remote listener before closing SSH.', {
+          ruleId: runtimeState.ruleId,
+          error,
+        });
+      }
     }
 
     for (const socket of runtimeState.localSockets) {
@@ -831,16 +845,27 @@ export class PortForwardSessionService {
     runtimeState.activeConnectionCount = 0;
   }
 
-  private async handleUnexpectedClose(ruleId: string, message: string): Promise<void> {
-    try {
-      const runtimeState = this.activeRules.get(ruleId);
-      if (!runtimeState) {
-        return;
-      }
+  /**
+   * Finalizes only the runtime that emitted the event. A stopped SSH client may
+   * report a late error or close after the same rule has already restarted.
+   *
+   * @param runtimeState Runtime that received the SSH event.
+   * @param message Failure reason to persist for this rule.
+   * @returns Resolves after attempting cleanup and recording the failure.
+   */
+  private async handleUnexpectedClose(runtimeState: PortForwardRuntimeState, message: string): Promise<void> {
+    const { ruleId } = runtimeState;
+    if (this.activeRules.get(ruleId) !== runtimeState) {
+      return;
+    }
 
+    try {
       runtimeState.lastError = message;
       this.activeRules.delete(ruleId);
-      await this.disposeRuntimeState(runtimeState);
+      await this.disposeRuntimeState(runtimeState, 'transport-failure');
+      if (this.activeRules.has(ruleId)) {
+        return;
+      }
       await this.getDbClient().portForwardRule.update({
         where: {
           id: ruleId,

@@ -65,7 +65,7 @@ flowchart TD
 
 `PortForwardSessionService` 拥有所有活动 socket、SSH client、channel 与远端转发监听。backend 关闭时会调用 `stop()`，并关闭每一个活动运行时条目。
 
-SSH 意外 close/error 的清理采用 best-effort 语义：先移除运行时资源；若最终 stopped/error 元数据持久化失败，只记录错误，不得形成导致 backend 退出的未处理 rejection。
+SSH 错误和关闭事件只作用于注册监听器的运行实例。旧客户端延迟发出的事件不会停止已重启的规则。连接异常中断时，后端跳过远端监听取消请求，直接释放本地资源。显式停止时如果取消请求失败，后端会记录错误并继续清理。最终状态写入失败时也会记录错误。
 
 显式 stop 会先移除运行时注册表条目，再关闭 SSH/listener 资源，因此 transport close 事件无法重新进入意外断线路径并对同一规则执行两次释放。
 
