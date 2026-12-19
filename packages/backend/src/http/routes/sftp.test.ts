@@ -212,7 +212,7 @@ test('SFTP task start route requires transfer ids and forwards authorized local 
     operation: 'upload',
     payload: {
       path: '/workspace/upload.bin',
-      localPath: 'C:\\staged\\upload.bin',
+      localPath: 'C:\\staged\\upload.bin\u00a0',
       transferId: UPLOAD_TRANSFER_ID,
       overwrite: true,
     },
@@ -223,7 +223,7 @@ test('SFTP task start route requires transfer ids and forwards authorized local 
     operation: 'download',
     payload: {
       path: '/workspace/download.bin',
-      localPath: 'C:\\downloads\\download.bin',
+      localPath: 'C:\\downloads\\download.bin\u00a0',
       transferId: DOWNLOAD_TRANSFER_ID,
     },
   });
@@ -236,7 +236,7 @@ test('SFTP task start route requires transfer ids and forwards authorized local 
         operation: 'upload',
         payload: {
           path: '/workspace/upload.bin',
-          localPath: 'C:\\staged\\upload.bin',
+          localPath: 'C:\\staged\\upload.bin\u00a0',
           expectedSize: undefined,
           expectedModifiedAt: undefined,
           overwrite: true,
@@ -250,7 +250,7 @@ test('SFTP task start route requires transfer ids and forwards authorized local 
         operation: 'download',
         payload: {
           path: '/workspace/download.bin',
-          localPath: 'C:\\downloads\\download.bin',
+          localPath: 'C:\\downloads\\download.bin\u00a0',
           transferId: DOWNLOAD_TRANSFER_ID,
         },
       },

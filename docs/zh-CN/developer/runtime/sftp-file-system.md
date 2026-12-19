@@ -153,7 +153,7 @@ sequenceDiagram
 - `SftpSessionService` 会监听底层 `ssh2` client 与 SFTP stream 的 `close`、`end` 和 `error`。一旦任一传输不可用，会话会从注册表中移除，使后续请求快速返回 `SFTP_SESSION_NOT_FOUND`，避免卡在已断开的 socket 后面。
 - 每个普通 SFTP callback 都有 60 秒 idle deadline。流操作只有在确认字节进度后才会刷新该期限；每个单独的底层 callback 或流操作还同时受 24 小时绝对上限约束。期限到达后会中止同会话的其他操作、移除会话、销毁 SFTP channel 与 SSH client；mutation 会按远端结果可能未知的情况保守报告。
 - `sftpReconnectMode` 默认值为 `passive`。被动模式下，只读 renderer 请求收到 `SFTP_SESSION_NOT_FOUND` 后，会创建一个替代会话、更新标签页 `sessionId`，并对该读取重放一次。mutation 永远不会自动重放；它可以为后续工作启动同一个共享会话修复，但会保留原失败，因为远端副作用可能已经发生。
-- 显式下载任务会将 Main 签发的精确本地路径授权绑定到同一 renderer 与 `transferId`，最多供一次重连重试使用。该重试只会在任务接纳或保留的任务终态快照返回 `SFTP_SESSION_NOT_FOUND` 后开放，60 秒后过期；任意其他终态响应都会立即撤销它。
+- 显式下载任务会将 Main 签发的精确本地路径授权绑定到同一 renderer 与 `transferId`，最多供一次重连重试使用。Main 和 Backend 在授权、重试和传输时都保留本地文件名末尾的空白字符。只有任务接纳或保留的任务终态快照返回 `SFTP_SESSION_NOT_FOUND` 后才能重试，授权将在 60 秒后过期。其他终态响应都会立即撤销授权。
 - `active` 当前作为用户可选设置落地：当页面已经知道当前会话过期时，使用同一套重连流程。它不会新增 backend 推送事件或轮询。
 - `off` 会禁用 renderer 重试。Backend 仍会移除已关闭会话，因此操作会快速以 session-not-found 信息失败，而不是保持 pending。
 - Backend 关闭时会关闭所有已注册的 SFTP 会话。

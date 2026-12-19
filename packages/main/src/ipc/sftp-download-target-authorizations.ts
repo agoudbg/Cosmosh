@@ -160,7 +160,7 @@ export class SftpDownloadTargetAuthorizationRegistry {
       throw new Error('SFTP download target path is invalid.');
     }
 
-    const normalizedPath = path.resolve(candidatePath.trim());
+    const normalizedPath = path.resolve(candidatePath);
     return process.platform === 'win32' ? normalizedPath.toLowerCase() : normalizedPath;
   }
 

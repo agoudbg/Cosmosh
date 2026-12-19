@@ -259,8 +259,8 @@ const parseSftpDownloadFileRequest = (payload: unknown): ValidationResult<Normal
     };
   }
 
-  const localPath = normalizeOptionalString(payload.localPath);
-  if (!localPath) {
+  const { localPath } = payload;
+  if (typeof localPath !== 'string' || !localPath.trim()) {
     return {
       error: buildValidationError('errors.sftp.localPathRequired', 'localPath is required.'),
     };
@@ -302,8 +302,8 @@ const parseSftpUploadFileRequest = (payload: unknown): ValidationResult<Normaliz
     };
   }
 
-  const localPath = normalizeOptionalString(payload.localPath);
-  if (!localPath) {
+  const { localPath } = payload;
+  if (typeof localPath !== 'string' || !localPath.trim()) {
     return {
       error: buildValidationError('errors.sftp.localPathRequired', 'localPath is required.'),
     };

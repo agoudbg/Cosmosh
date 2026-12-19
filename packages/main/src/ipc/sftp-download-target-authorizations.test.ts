@@ -15,6 +15,20 @@ test('single-use SFTP download targets are owner-bound and consumed once', () =>
   assert.throws(() => registry.consume(10, authorizedPath), /not authorized/);
 });
 
+test('download authorization and its retry distinguish trailing whitespace in a selected name', () => {
+  const registry = new SftpDownloadTargetAuthorizationRegistry();
+  const selected = path.join('downloads', 'report.txt\u00a0');
+  const transferId = 'f57aa040-3138-4bf5-b329-ec4c9242fbb8';
+  const authorizedPath = registry.authorize(12, selected, { reusable: false });
+
+  assert.equal(path.basename(authorizedPath), 'report.txt\u00a0');
+  assert.throws(() => registry.consumeForTransfer(12, selected.trim(), transferId), /not authorized/);
+  assert.equal(registry.consumeForTransfer(12, selected, transferId), authorizedPath);
+  registry.allowTransferRetry(12, transferId);
+  assert.throws(() => registry.consumeForTransfer(12, selected.trim(), transferId), /not authorized/);
+  assert.equal(registry.consumeForTransfer(12, selected, transferId), authorizedPath);
+});
+
 test('reusable SFTP download targets remain available to their owner', () => {
   const registry = new SftpDownloadTargetAuthorizationRegistry();
   const authorizedPath = registry.authorize(20, path.join('temporary', 'preview.png'), {

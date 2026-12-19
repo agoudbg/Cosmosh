@@ -42,6 +42,9 @@ test('SFTP temporary root helpers resolve only existing files inside the canonic
     await fs.writeFile(outsidePath, 'outside', 'utf8');
 
     assert.equal(await resolveExistingSftpTemporaryFilePath(rootPath, filePath), await fs.realpath(filePath));
+    const adjacentPath = filePath + '\u00a0';
+    await fs.writeFile(adjacentPath, 'adjacent', 'utf8');
+    assert.equal(await resolveExistingSftpTemporaryFilePath(rootPath, adjacentPath), await fs.realpath(adjacentPath));
     await assert.rejects(() => resolveExistingSftpTemporaryFilePath(rootPath, outsidePath), /Invalid file path/);
   } finally {
     await fs.rm(parentPath, { force: true, recursive: true });

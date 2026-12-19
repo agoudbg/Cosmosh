@@ -194,7 +194,7 @@ export const resolveExistingSftpTemporaryFilePath = async (
     throw new Error('Invalid file path.');
   }
 
-  const normalizedPath = path.resolve(candidatePath.trim());
+  const normalizedPath = path.resolve(candidatePath);
   if (!isPathInsideDirectory(normalizedPath, rootPath)) {
     throw new Error('Invalid file path.');
   }

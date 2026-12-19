@@ -1466,8 +1466,7 @@ export class SftpSessionService {
       };
     }
 
-    const normalizedLocalPath = localPath?.trim();
-    if (!normalizedLocalPath) {
+    if (!localPath?.trim()) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.localPathRequired'),
@@ -1484,14 +1483,14 @@ export class SftpSessionService {
       }
 
       this.beginTransfer(transferId, 'download', sourceStats.size);
-      await this.downloadFileToLocalPath(session, normalizedPath, normalizedLocalPath, transferId);
+      await this.downloadFileToLocalPath(session, normalizedPath, localPath, transferId);
       this.completeTransfer(transferId);
 
       return {
         type: 'success',
         sessionId,
         path: normalizedPath,
-        localPath: normalizedLocalPath,
+        localPath,
         size: sourceStats.size,
       };
     } catch (error: unknown) {
@@ -1572,15 +1571,14 @@ export class SftpSessionService {
       };
     }
 
-    const requestedLocalPath = localPath?.trim() ?? '';
-    if (!requestedLocalPath) {
+    if (!localPath?.trim()) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.localPathRequired'),
       };
     }
 
-    const normalizedLocalPath = path.resolve(requestedLocalPath);
+    const normalizedLocalPath = path.resolve(localPath);
     if (!isLocalPathInsideDirectory(normalizedLocalPath, this.sftpTemporaryRootPath)) {
       return {
         type: 'failed',

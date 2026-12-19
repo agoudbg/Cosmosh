@@ -1114,6 +1114,28 @@ test('SftpSessionService downloadFile writes large content and records completed
   }
 });
 
+test('SftpSessionService downloadFile leaves the file beside the selected destination untouched', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/srv/report.txt';
+  session.sftp = createDownloadSftpMock(remotePath, Buffer.from('downloaded'));
+  registerTestSession(service, session);
+  const directory = await fs.mkdtemp(path.join(TEST_SFTP_TEMP_ROOT_PATH, 'download-name-'));
+  const neighbor = path.join(directory, 'report.txt');
+  const destination = neighbor + '\u00a0';
+
+  try {
+    await fs.writeFile(neighbor, 'original');
+    const result = await service.downloadFile(session.sessionId, remotePath, destination);
+    assert.equal(result.type, 'success');
+    assert.equal(await fs.readFile(neighbor, 'utf8'), 'original');
+    assert.equal(await fs.readFile(destination, 'utf8'), 'downloaded');
+    assert.equal(result.localPath, destination);
+  } finally {
+    await fs.rm(directory, { force: true, recursive: true });
+  }
+});
+
 test('SftpSessionService downloadFile reports rolling speed while a transfer is active', async () => {
   const service = createTestSftpSessionService();
   const session = createTestSftpSession();
@@ -1296,9 +1318,10 @@ test('SftpSessionService uploadFile creates a new remote file without an opening
   session.sftp = uploadSftp.sftp;
   registerTestSession(service, session);
 
-  const uploadableFile = await createUploadableTempFile('new-file.txt', 'new upload');
+  const uploadableFile = await createUploadableTempFile('new-file.txt\u00a0', 'new upload');
 
   try {
+    await fs.writeFile(uploadableFile.localPath.trim(), 'different file');
     const result = await service.uploadFile(session.sessionId, remotePath, uploadableFile.localPath);
 
     assert.equal(result.type, 'success');
