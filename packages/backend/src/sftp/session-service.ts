@@ -726,14 +726,25 @@ export const buildSftpCopyTargetCandidate = (targetPath: string, attempt: number
 };
 
 /**
- * Checks whether a normalized path is safe for mutating entry-level operations.
+ * Checks whether the last path component names a concrete entry.
  *
- * @param targetPath Normalized SFTP path.
- * @returns True when the normalized path names a concrete entry.
+ * @param targetPath SFTP path with POSIX separators.
+ * @returns False for an empty name, root or a directory marker.
  */
 export const isMutableSftpEntryPath = (targetPath: string): boolean => {
   const name = POSIX_PATH.basename(targetPath);
   return name !== '' && name !== '.' && name !== '..';
+};
+
+/**
+ * Checks the final component before normalization can turn /dir/child/.. into /dir.
+ *
+ * @param input Requested source or destination of an entry mutation.
+ * @returns A normalized entry path, or undefined for a directory marker.
+ */
+const normalizeSftpMutationPath = (input: string | undefined): string | undefined => {
+  const requested = parseSftpRemotePath(input);
+  return requested && isMutableSftpEntryPath(requested) ? POSIX_PATH.normalize(requested) : undefined;
 };
 
 /**
@@ -1375,8 +1386,8 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const normalizedPath = normalizeSftpPathInput(requestedPath);
-    if (!isMutableSftpEntryPath(normalizedPath)) {
+    const normalizedPath = normalizeSftpMutationPath(requestedPath);
+    if (!normalizedPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -1598,8 +1609,8 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const normalizedPath = normalizeSftpPathInput(requestedPath);
-    if (!isMutableSftpEntryPath(normalizedPath)) {
+    const normalizedPath = normalizeSftpMutationPath(requestedPath);
+    if (!normalizedPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -1797,8 +1808,8 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const normalizedPath = normalizeSftpPathInput(requestedPath);
-    if (!isMutableSftpEntryPath(normalizedPath)) {
+    const normalizedPath = normalizeSftpMutationPath(requestedPath);
+    if (!normalizedPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -1859,8 +1870,8 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const normalizedPath = normalizeSftpPathInput(requestedPath);
-    if (!isMutableSftpEntryPath(normalizedPath)) {
+    const normalizedPath = normalizeSftpMutationPath(requestedPath);
+    if (!normalizedPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -1928,9 +1939,9 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const sourcePath = normalizeSftpPathInput(requestedSourcePath);
-    const targetPath = normalizeSftpPathInput(requestedTargetPath);
-    if (!isMutableSftpEntryPath(sourcePath) || !isMutableSftpEntryPath(targetPath)) {
+    const sourcePath = normalizeSftpMutationPath(requestedSourcePath);
+    const targetPath = normalizeSftpMutationPath(requestedTargetPath);
+    if (!sourcePath || !targetPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -2018,9 +2029,9 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const sourcePath = normalizeSftpPathInput(requestedSourcePath);
-    const targetPath = normalizeSftpPathInput(requestedTargetPath);
-    if (!isMutableSftpEntryPath(sourcePath) || !isMutableSftpEntryPath(targetPath)) {
+    const sourcePath = normalizeSftpMutationPath(requestedSourcePath);
+    const targetPath = normalizeSftpMutationPath(requestedTargetPath);
+    if (!sourcePath || !targetPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -2072,9 +2083,9 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const sourcePath = normalizeSftpPathInput(requestedSourcePath);
-    const targetPath = normalizeSftpPathInput(requestedTargetPath);
-    if (!isMutableSftpEntryPath(sourcePath) || !isMutableSftpEntryPath(targetPath)) {
+    const sourcePath = normalizeSftpMutationPath(requestedSourcePath);
+    const targetPath = normalizeSftpMutationPath(requestedTargetPath);
+    if (!sourcePath || !targetPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -2149,8 +2160,8 @@ export class SftpSessionService {
       return { type: 'not-found' };
     }
 
-    const normalizedPath = normalizeSftpPathInput(requestedPath);
-    if (!isMutableSftpEntryPath(normalizedPath)) {
+    const normalizedPath = normalizeSftpMutationPath(requestedPath);
+    if (!normalizedPath) {
       return {
         type: 'failed',
         message: session.t('errors.sftp.pathRequired'),
@@ -2241,16 +2252,16 @@ export class SftpSessionService {
       };
     }
 
-    const entries = input.entries.map((entry) => ({
-      path: normalizeSftpPathInput(entry.path),
-      type: entry.type,
-    }));
-
-    if (entries.some((entry) => !isMutableSftpEntryPath(entry.path))) {
-      return {
-        type: 'failed',
-        message: session.t('errors.sftp.pathRequired'),
-      };
+    const entries: SftpBatchOperationEntry[] = [];
+    for (const entry of input.entries) {
+      const entryPath = normalizeSftpMutationPath(entry.path);
+      if (!entryPath) {
+        return {
+          type: 'failed',
+          message: session.t('errors.sftp.pathRequired'),
+        };
+      }
+      entries.push({ path: entryPath, type: entry.type });
     }
 
     const results: SftpBatchOperationItemResult[] = [];

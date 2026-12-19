@@ -301,7 +301,7 @@ Security constraints:
 - Text preview writes accept UTF-8 strings only, enforce the backend preview-write size cap, require a regular remote file, and preserve the existing remote conflict guard before replacing the target through a remote temp file.
 - Upload write-back only accepts local paths selected through the validated temp-file flow and rejects remote writes when the target is not a regular file. Backend validates upload sources with lexical containment, `lstat`, and `realpath` against the canonical Main-owned root before opening them. Non-overwrite writes are also rejected when the remote conflict snapshot no longer matches; overwrite writes require the renderer's explicit second confirmation and `overwrite: true`.
 - Native upload selection and external file drops do not grant renderer arbitrary filesystem read access. For drops, renderer passes `File` objects to preload; preload uses Electron `webUtils.getPathForFile(...)` to create a narrow IPC payload for main. Main copies only user-selected or dropped regular files into the controlled temp root, backend accepts uploads only from that canonical root, and cleanup IPC validates every candidate before deleting the staged file.
-- Backend rejects empty targets and paths that normalize to the root, current directory or a parent directory marker for write operations. Directory navigation still accepts these markers.
+- Before normalizing a path for an entry mutation, the backend rejects empty paths, the root and final `.` or `..` components. This prevents recursive deletion of `/dir/child/..` from removing `/dir`. All batch entries are checked before any item runs. Directory navigation and paths such as `../sibling` still work.
 
 ## 7. Renderer UX Contract
 

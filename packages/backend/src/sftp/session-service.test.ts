@@ -765,12 +765,61 @@ test('recursive deletes reject directory markers before accessing the remote fil
   session.sftp = sftp;
   registerTestSession(service, session);
 
-  for (const input of ['.', './', 'dir/../', '..', '../', '../../', '/srv/..', '/']) {
+  for (const input of [
+    '.',
+    './',
+    'dir/../',
+    '..',
+    '../',
+    '../../',
+    '/srv/..',
+    '/',
+    '/srv/.',
+    '/srv/app/../',
+    '/srv/a\\b/..',
+    'dir\\child\\..',
+  ]) {
     assert.equal((await service.deleteEntry(session.sessionId, input, true)).type, 'failed', input);
   }
+  const batch = await service.runBatchOperation(session.sessionId, {
+    operation: 'delete',
+    entries: [
+      { path: '/srv/valid', type: 'file' },
+      { path: '/srv/app/..', type: 'directory' },
+    ],
+  });
+  assert.equal(batch.type, 'failed');
   assert.deepEqual(inspected, []);
-  assert.equal((await service.deleteEntry(session.sessionId, '../sibling', true)).type, 'success');
-  assert.deepEqual(inspected, ['../sibling']);
+  for (const input of ['../sibling', '/srv/app/../sibling', '/srv/.. ', '/srv/a\\.']) {
+    assert.equal((await service.deleteEntry(session.sessionId, input, true)).type, 'success', input);
+  }
+  assert.deepEqual(inspected, ['../sibling', '/srv/sibling', '/srv/.. ', '/srv/a\\.']);
+});
+
+test('directory markers cannot select an ancestor as the source or destination of an entry mutation', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const transport = createRenameSftpMock({
+    '/srv/app': createTestSftpStats({ size: 12, mtime: 1_710_000_000 }),
+  });
+  session.sftp = transport.sftp;
+  registerTestSession(service, session);
+  const id = session.sessionId;
+  const marker = '/srv/app/child/..';
+  const target = '/srv/new';
+  const rejected = { type: 'failed', message: 'errors.sftp.pathRequired' };
+  assert.deepEqual(await service.renameEntry(id, marker, target), rejected);
+  assert.deepEqual(await service.renameEntry(id, '/srv/app', target + '/.'), rejected);
+  assert.deepEqual(await service.copyEntry(id, marker, target), rejected);
+  assert.deepEqual(await service.copyEntry(id, '/srv/app', target + '/.'), rejected);
+  assert.deepEqual(await service.createFile(id, marker), rejected);
+  assert.deepEqual(await service.createDirectory(id, marker), rejected);
+  assert.deepEqual(await service.uploadFile(id, marker, undefined), rejected);
+  assert.deepEqual(
+    await service.writeTextFile(id, marker, '', { size: 0, modifiedAt: new Date(0).toISOString() }),
+    rejected,
+  );
+  assert.deepEqual(transport.renames, []);
 });
 
 test('resolveSftpEntryType maps POSIX file bits', () => {
