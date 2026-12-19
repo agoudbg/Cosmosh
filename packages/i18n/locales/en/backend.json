@@ -76,6 +76,7 @@
       "fileCreateFailedNoReason": "Failed to create file.",
       "fileDownloadFailedNoReason": "Failed to download file.",
       "fileReadFailedNoReason": "Failed to read file.",
+      "fileReadIncomplete": "The file ended before the expected number of bytes was read. Refresh and try again.",
       "fileReadUnsupported": "Preview only supports regular files.",
       "fileUploadFailedNoReason": "Failed to upload file.",
       "fileUploadRemoteChanged": "The remote file has changed. Refresh the directory and try again.",

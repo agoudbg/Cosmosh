@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, lstatSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Transform } from 'node:stream';
+import { type Readable, Transform, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import {
@@ -393,6 +393,12 @@ export type UploadSftpFileOptions = {
 
 type RemoteFileReplacementOptions = {
   expectedRemoteSnapshot?: UploadSftpFileConflictSnapshot;
+};
+
+/** Initial source size and optional progress tracking for one file stream. */
+type SftpFileTransfer = {
+  expectedBytes: number;
+  transferId?: string;
 };
 
 /**
@@ -1483,7 +1489,10 @@ export class SftpSessionService {
       }
 
       this.beginTransfer(transferId, 'download', sourceStats.size);
-      await this.downloadFileToLocalPath(session, normalizedPath, localPath, transferId);
+      const size = await this.downloadFileToLocalPath(session, normalizedPath, localPath, {
+        expectedBytes: sourceStats.size,
+        transferId,
+      });
       this.completeTransfer(transferId);
 
       return {
@@ -1491,7 +1500,7 @@ export class SftpSessionService {
         sessionId,
         path: normalizedPath,
         localPath,
-        size: sourceStats.size,
+        size,
       };
     } catch (error: unknown) {
       const message = this.resolveErrorMessage(error, session.t('errors.sftp.fileDownloadFailedNoReason'));
@@ -1637,6 +1646,7 @@ export class SftpSessionService {
         };
       }
 
+      const transfer = { expectedBytes: localStats.size, transferId: options.transferId };
       this.beginTransfer(options.transferId, 'upload', localStats.size);
       if (targetStats) {
         await this.uploadLocalFileToRemotePath(
@@ -1647,16 +1657,14 @@ export class SftpSessionService {
           {
             expectedRemoteSnapshot: options.overwrite ? undefined : expectedRemoteSnapshot,
           },
-          options.transferId,
+          transfer,
         );
       } else {
-        await this.createRemoteFileFromLocalPath(
-          session,
-          canonicalLocalPath,
-          normalizedPath,
-          0o644,
-          options.transferId,
-        );
+        await this.createRemoteFileFromStream(session, normalizedPath, 0o644, {
+          ...transfer,
+          operation: 'upload-stream',
+          open: () => createReadStream(canonicalLocalPath, { flags: 'r' }),
+        });
       }
 
       this.logSftpMutation(session, 'upload', {
@@ -3778,7 +3786,7 @@ export class SftpSessionService {
       const nextReadLength = length - bytesReadTotal;
       const bytesRead = await this.read(session, handle, buffer, bytesReadTotal, nextReadLength, bytesReadTotal);
       if (bytesRead <= 0) {
-        break;
+        throw new Error(session.t('errors.sftp.fileReadIncomplete'));
       }
 
       bytesReadTotal += bytesRead;
@@ -3993,13 +4001,13 @@ export class SftpSessionService {
   }
 
   /**
-   * Best-effort removes a remote temp file created during upload replacement.
+   * Removes an incomplete remote file without masking the original transfer error.
    *
    * @param session Live SFTP session.
-   * @param targetPath Remote temp path.
+   * @param targetPath Temporary or newly created destination path.
    * @returns Nothing.
    */
-  private async unlinkRemoteTempFile(session: SftpLiveSession, targetPath: string): Promise<void> {
+  private async removeIncompleteRemoteFile(session: SftpLiveSession, targetPath: string): Promise<void> {
     try {
       await this.unlink(session, targetPath);
     } catch (error: unknown) {
@@ -4012,10 +4020,7 @@ export class SftpSessionService {
         : {
             name: error instanceof Error ? error.name : 'UnknownError',
           };
-      console.warn(
-        '[sftp] Failed to remove a remote upload temporary file; preserving the primary upload failure.',
-        diagnostic,
-      );
+      console.warn('[sftp] Failed to remove an incomplete remote file after a transfer error.', diagnostic);
     }
   }
 
@@ -4079,22 +4084,6 @@ export class SftpSessionService {
     return await this.renameEntryPrimitive(sessionId, entry.path, targetPath);
   }
 
-  private async copyFile(
-    session: SftpLiveSession,
-    sourcePath: string,
-    targetPath: string,
-    sourceStats: Stats,
-  ): Promise<void> {
-    await this.runSftpOperation(session, 'copy-stream', 'mutation', async ({ signal, markProgress }) => {
-      const readStream = session.sftp.createReadStream(sourcePath, { flags: 'r' });
-      const writeStream = session.sftp.createWriteStream(targetPath, {
-        flags: 'wx',
-        mode: sourceStats.mode & 0o777,
-      });
-      await pipeline(readStream, this.createTransferCountingStream(undefined, markProgress), writeStream, { signal });
-    });
-  }
-
   /**
    * Resolves a renderer-supplied upload source into a canonical Main-owned temp file path.
    *
@@ -4130,14 +4119,15 @@ export class SftpSessionService {
    * @param session Live SFTP session.
    * @param sourcePath Remote file path.
    * @param localPath Final local destination path.
-   * @returns Nothing.
+   * @param transfer Source byte count and optional progress identifier.
+   * @returns Bytes saved to the local file, including any data appended during the read.
    */
   private async downloadFileToLocalPath(
     session: SftpLiveSession,
     sourcePath: string,
     localPath: string,
-    transferId?: string,
-  ): Promise<void> {
+    transfer: SftpFileTransfer,
+  ): Promise<number> {
     const localDirectory = path.dirname(localPath);
     const temporaryPath = path.join(
       localDirectory,
@@ -4147,7 +4137,7 @@ export class SftpSessionService {
     await fs.mkdir(localDirectory, { recursive: true });
 
     try {
-      await this.runSftpOperation(session, 'download-stream', 'read', async ({ signal, markProgress }) => {
+      const size = await this.runSftpOperation(session, 'download-stream', 'read', async (context) => {
         const readStream = session.sftp.createReadStream(sourcePath, { flags: 'r' });
         const shouldHardenTemporaryFile = isLocalPathInsideDirectory(
           path.resolve(localPath),
@@ -4157,11 +4147,10 @@ export class SftpSessionService {
           flags: 'wx',
           ...(shouldHardenTemporaryFile ? { mode: 0o600 } : {}),
         });
-        await pipeline(readStream, this.createTransferCountingStream(transferId, markProgress), writeStream, {
-          signal,
-        });
+        return await this.pipeFile(session, readStream, writeStream, context, transfer);
       });
       await fs.rename(temporaryPath, localPath);
+      return size;
     } catch (error: unknown) {
       await fs.unlink(temporaryPath).catch(() => undefined);
       throw error;
@@ -4175,6 +4164,8 @@ export class SftpSessionService {
    * @param localPath Existing local file path.
    * @param targetPath Remote file path to replace.
    * @param mode Remote file permission bits to preserve.
+   * @param options Snapshot to verify before replacement.
+   * @param transfer Source byte count and optional progress identifier.
    * @returns Nothing.
    */
   private async uploadLocalFileToRemotePath(
@@ -4183,7 +4174,7 @@ export class SftpSessionService {
     targetPath: string,
     mode: number,
     options: RemoteFileReplacementOptions,
-    transferId?: string,
+    transfer: SftpFileTransfer,
   ): Promise<void> {
     const remoteDirectory = this.resolveParentPath(targetPath) ?? '.';
     const temporaryPath = joinSftpPath(
@@ -4192,56 +4183,52 @@ export class SftpSessionService {
     );
 
     try {
-      await this.runSftpOperation(session, 'upload-stream', 'mutation', async ({ signal, markProgress }) => {
+      await this.runSftpOperation(session, 'upload-stream', 'mutation', async (context) => {
         const readStream = createReadStream(localPath, { flags: 'r' });
         const writeStream = session.sftp.createWriteStream(temporaryPath, { flags: 'wx', mode });
-        await pipeline(readStream, this.createTransferCountingStream(transferId, markProgress), writeStream, {
-          signal,
-        });
+        await this.pipeFile(session, readStream, writeStream, context, transfer);
       });
       await this.replaceRemoteFileFromTemp(session, temporaryPath, targetPath, options);
     } catch (error: unknown) {
-      await this.unlinkRemoteTempFile(session, temporaryPath);
+      await this.removeIncompleteRemoteFile(session, temporaryPath);
       throw error;
     }
   }
 
   /**
-   * Streams a local file into a new remote path without replacing an existing entry.
+   * Creates an exclusive remote destination for an upload or copy. Only a successful
+   * open gives this operation ownership of the destination for failure cleanup.
    *
    * @param session Live SFTP session.
-   * @param localPath Existing local file path.
    * @param targetPath New remote file path.
    * @param mode Initial remote permission bits.
+   * @param source Stream factory, initial file size and transfer metadata.
    * @returns Nothing.
    */
-  private async createRemoteFileFromLocalPath(
+  private async createRemoteFileFromStream(
     session: SftpLiveSession,
-    localPath: string,
     targetPath: string,
     mode: number,
-    transferId?: string,
+    source: SftpFileTransfer & { operation: 'upload-stream' | 'copy-stream'; open: () => Readable },
   ): Promise<void> {
     let didOpenTarget = false;
 
     try {
-      await this.runSftpOperation(session, 'upload-stream', 'mutation', async ({ signal, markProgress }) => {
-        const readStream = createReadStream(localPath, { flags: 'r' });
+      await this.runSftpOperation(session, source.operation, 'mutation', async (context) => {
+        const readStream = source.open();
         const writeStream = session.sftp.createWriteStream(targetPath, { flags: 'wx', mode });
         writeStream.once('open', () => {
           didOpenTarget = true;
         });
-        await pipeline(readStream, this.createTransferCountingStream(transferId, markProgress), writeStream, {
-          signal,
-        });
+        await this.pipeFile(session, readStream, writeStream, context, source);
       });
     } catch (error: unknown) {
-      if (this.isFileAlreadyExistsError(error)) {
+      if (source.operation === 'upload-stream' && this.isFileAlreadyExistsError(error)) {
         throw new SftpRemoteConflictError(session.t('errors.sftp.fileUploadTargetExists'));
       }
 
       if (didOpenTarget) {
-        await this.unlinkRemoteTempFile(session, targetPath);
+        await this.removeIncompleteRemoteFile(session, targetPath);
       }
       throw error;
     }
@@ -4277,20 +4264,38 @@ export class SftpSessionService {
   }
 
   /**
-   * Creates a binary pass-through stream that updates progress without buffering file contents.
+   * Counts streamed bytes independently of optional progress reporting. A growing
+   * file can produce more data than expected, but early EOF cannot complete a transfer.
    *
-   * @param transferId Optional renderer-generated identifier.
-   * @param markProgress Optional operation-idle deadline refresh callback.
-   * @returns Transform stream suitable for Node pipeline composition.
+   * @param session Live SFTP session.
+   * @param source Open source stream.
+   * @param destination Open destination stream.
+   * @param context Operation cancellation and idle deadline.
+   * @param transfer Source byte count and optional progress identifier.
+   * @returns Bytes transferred after the pipeline completes.
    */
-  private createTransferCountingStream(transferId: string | undefined, markProgress?: () => void): Transform {
-    return new Transform({
+  private async pipeFile(
+    session: SftpLiveSession,
+    source: Readable,
+    destination: Writable,
+    context: SftpOperationGuardContext,
+    transfer: SftpFileTransfer,
+  ): Promise<number> {
+    let bytes = 0;
+    const counter = new Transform({
       transform: (chunk: Buffer, _encoding, callback): void => {
-        markProgress?.();
-        this.recordTransferredBytes(transferId, chunk.byteLength);
+        bytes += chunk.byteLength;
+        context.markProgress();
+        this.recordTransferredBytes(transfer.transferId, chunk.byteLength);
         callback(null, chunk);
       },
     });
+
+    await pipeline(source, counter, destination, { signal: context.signal });
+    if (bytes < transfer.expectedBytes) {
+      throw new Error(session.t('errors.sftp.fileReadIncomplete'));
+    }
+    return bytes;
   }
 
   /**
@@ -4422,7 +4427,7 @@ export class SftpSessionService {
       await this.writeFile(session, temporaryPath, data, mode);
       await this.replaceRemoteFileFromTemp(session, temporaryPath, targetPath, options);
     } catch (error: unknown) {
-      await this.unlinkRemoteTempFile(session, temporaryPath);
+      await this.removeIncompleteRemoteFile(session, temporaryPath);
       throw error;
     }
   }
@@ -4447,7 +4452,11 @@ export class SftpSessionService {
     }
 
     if (sourceStats.isFile()) {
-      await this.copyFile(session, sourcePath, targetPath, sourceStats);
+      await this.createRemoteFileFromStream(session, targetPath, sourceStats.mode & 0o777, {
+        operation: 'copy-stream',
+        expectedBytes: sourceStats.size,
+        open: () => session.sftp.createReadStream(sourcePath, { flags: 'r' }),
+      });
       return;
     }
 

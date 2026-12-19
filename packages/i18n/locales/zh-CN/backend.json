@@ -76,6 +76,7 @@
       "fileCreateFailedNoReason": "创建文件失败。",
       "fileDownloadFailedNoReason": "下载文件失败。",
       "fileReadFailedNoReason": "读取文件失败。",
+      "fileReadIncomplete": "文件读取提前结束，实际读取的字节数少于预期。请刷新后重试。",
       "fileReadUnsupported": "预览仅支持打开普通文件。",
       "fileUploadFailedNoReason": "上传文件失败。",
       "fileUploadRemoteChanged": "远程文件已被编辑。请刷新目录后重试。",

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { chmodSync, mkdtempSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdtempSync, realpathSync, truncateSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -515,7 +515,7 @@ const createUploadSftpMock = (
   sftp.createWriteStream = (targetPath, streamOptions): Writable => {
     const chunks: Buffer[] = [];
     writes.push(targetPath);
-    return new Writable({
+    const stream = new Writable({
       write(chunk, _encoding, callback): void {
         chunks.push(Buffer.from(chunk));
         callback();
@@ -532,6 +532,8 @@ const createUploadSftpMock = (
         callback();
       },
     });
+    queueMicrotask(() => stream.emit('open'));
+    return stream;
   };
   sftp.rename = (sourcePath, targetPath, callback): void => {
     renames.push({ sourcePath, targetPath });
@@ -1078,6 +1080,123 @@ test('SftpSessionService renameEntry rejects moving a directory into its descend
   assert.deepEqual(renameSftp.renames, []);
 });
 
+test('preview reads continue across short chunks but reject an unexpected end of file', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/srv/document.txt';
+  const original = Buffer.alloc(1100, 0x61);
+  let available = original;
+  let closed = 0;
+  session.sftp = Object.assign(createDownloadSftpMock(remotePath, original), {
+    open: (_path: string, _mode: string, done: (error: null, handle: Buffer) => void) => done(null, Buffer.alloc(1)),
+    read: (
+      _handle: Buffer,
+      buffer: Buffer,
+      offset: number,
+      length: number,
+      position: number,
+      done: (error: null, count: number) => void,
+    ) => done(null, available.copy(buffer, offset, position, position + Math.min(length, 128))),
+    close: (_handle: Buffer, done: (error: null) => void) => {
+      closed += 1;
+      done(null);
+    },
+  });
+  registerTestSession(service, session);
+
+  const limited = await service.readFilePreview(session.sessionId, remotePath, 1024);
+  assert.equal(limited.type, 'success');
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.content, 'a'.repeat(1024));
+  const full = await service.readFilePreview(session.sessionId, remotePath);
+  assert.equal(full.type, 'success');
+  assert.equal(full.truncated, false);
+  assert.equal(full.content, original.toString('utf8'));
+
+  available = original.subarray(0, 3);
+  assert.deepEqual(await service.readFilePreview(session.sessionId, remotePath), {
+    type: 'failed',
+    message: 'errors.sftp.fileReadIncomplete',
+  });
+  assert.equal(closed, 3);
+});
+
+test('an early download EOF preserves the previous local file and reports actual progress', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/srv/document.txt';
+  const transferId = 'f57aa040-3138-4bf5-b329-ec4c9242fbb8';
+  const sftp = createDownloadSftpMock(remotePath, Buffer.alloc(8));
+  sftp.createReadStream = () => Readable.from([Buffer.from('cut')]);
+  session.sftp = sftp;
+  registerTestSession(service, session);
+  const destination = await createUploadableTempFile('document.txt', 'original');
+  try {
+    const result = await service.downloadFile(session.sessionId, remotePath, destination.localPath, transferId);
+    assert.deepEqual(result, { type: 'failed', message: 'errors.sftp.fileReadIncomplete' });
+    assert.equal(await fs.readFile(destination.localPath, 'utf8'), 'original');
+    assert.deepEqual(await fs.readdir(path.dirname(destination.localPath)), ['document.txt']);
+    const progress = service.getTransferProgress(transferId);
+    assert.equal(progress?.status, 'failed');
+    assert.equal(progress?.transferredBytes, 3);
+    assert.equal(progress?.totalBytes, 8);
+  } finally {
+    await destination.cleanup();
+  }
+});
+
+test('downloads support empty and growing sources and report the actual file size', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const remotePath = '/srv/log';
+  const sftp = createDownloadSftpMock(remotePath, Buffer.alloc(0));
+  session.sftp = sftp;
+  registerTestSession(service, session);
+  const destination = await createUploadableTempFile('log', 'previous');
+  try {
+    for (const content of ['', 'new data']) {
+      sftp.createReadStream = () => Readable.from([Buffer.from(content)]);
+      const result = await service.downloadFile(session.sessionId, remotePath, destination.localPath);
+      assert.equal(result.type, 'success');
+      assert.equal(result.size, Buffer.byteLength(content));
+      assert.equal(await fs.readFile(destination.localPath, 'utf8'), content);
+    }
+  } finally {
+    await destination.cleanup();
+  }
+});
+
+test('remote copy fails and cleans up a short file after an early source EOF', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const source = '/srv/original';
+  const target = '/srv/copy';
+  const remote = createUploadSftpMock({ [source]: createTestSftpStats({ size: 8, mtime: 1_710_000_000 }) });
+  session.sftp = Object.assign(remote.sftp, { createReadStream: () => Readable.from([Buffer.from('cut')]) });
+  registerTestSession(service, session);
+  assert.deepEqual(await service.copyEntry(session.sessionId, source, target), {
+    type: 'failed',
+    message: 'errors.sftp.fileReadIncomplete',
+  });
+  assert.deepEqual(remote.unlinks, [target]);
+});
+
+test('remote copy never unlinks a destination it could not create exclusively', async () => {
+  const service = createTestSftpSessionService();
+  const session = createTestSftpSession();
+  const source = '/srv/original';
+  const remote = createUploadSftpMock({ [source]: createTestSftpStats({ size: 8, mtime: 1_710_000_000 }) });
+  remote.sftp.createWriteStream = () =>
+    new Writable({
+      construct: (done) => done(Object.assign(new Error('Failure'), { code: 4 })),
+    });
+  session.sftp = Object.assign(remote.sftp, { createReadStream: () => Readable.from([Buffer.alloc(8)]) });
+  registerTestSession(service, session);
+  const result = await service.copyEntry(session.sessionId, source, '/srv/copy');
+  assert.equal(result.type, 'failed');
+  assert.deepEqual(remote.unlinks, []);
+});
+
 test('SftpSessionService downloadFile writes large content and records completed byte progress', async () => {
   const service = createTestSftpSessionService();
   const session = createTestSftpSession();
@@ -1309,6 +1428,37 @@ test('SftpSessionService uploadFile replaces a matching remote regular file', as
     await uploadableFile.cleanup();
   }
 });
+
+for (const replacing of [true, false]) {
+  test(`uploads reject a shortened local source when ${replacing ? 'replacing' : 'creating'} a file`, async () => {
+    const service = createTestSftpSessionService();
+    const session = createTestSftpSession();
+    const target = '/srv/result.txt';
+    const stats = createTestSftpStats({ size: 8, mtime: 1_710_000_000 });
+    const remote = createUploadSftpMock(replacing ? { [target]: stats } : {});
+    const source = await createUploadableTempFile('source.txt', 'original');
+    const createWriteStream = remote.sftp.createWriteStream;
+    remote.sftp.createWriteStream = (path, options) => {
+      truncateSync(source.localPath, 3);
+      return createWriteStream(path, options);
+    };
+    session.sftp = remote.sftp;
+    registerTestSession(service, session);
+
+    try {
+      const result = await service.uploadFile(session.sessionId, target, source.localPath, undefined, {
+        overwrite: replacing,
+      });
+      assert.deepEqual(result, { type: 'failed', message: 'errors.sftp.fileReadIncomplete' });
+      assert.deepEqual(remote.renames, []);
+      assert.equal(remote.writes.length, 1);
+      assert.equal(remote.writes[0] === target, !replacing);
+      assert.deepEqual(remote.unlinks, remote.writes);
+    } finally {
+      await source.cleanup();
+    }
+  });
+}
 
 test('SftpSessionService uploadFile creates a new remote file without an opening snapshot', async () => {
   const service = createTestSftpSessionService();
