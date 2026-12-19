@@ -92,7 +92,8 @@ Runtime constraints:
 - Default local bind host is `127.0.0.1`.
 - Non-localhost local bind hosts are allowed for advanced users, but renderer UI must show an explicit risk warning.
 - Each active rule is limited to 64 concurrent connections.
-- Individual connection setup timeout is 15 seconds.
+- Connection setup has a 15-second timeout. Established connections can remain idle, including remote forwards. A channel that opens after its local socket closes is released immediately.
+- Dynamic forwarding pauses the local socket while SSH opens the channel. Bytes following the SOCKS5 request and bytes received during setup reach the target in order.
 - SOCKS5 supports no-auth TCP CONNECT for IPv4, IPv6, and domain targets. UDP ASSOCIATE, BIND, and authentication are unsupported.
 
 ## 6. Authentication and Host Trust

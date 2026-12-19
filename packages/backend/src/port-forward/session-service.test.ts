@@ -1,12 +1,132 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import type { PrismaClient } from '@prisma/client';
-import type { Client } from 'ssh2';
+import { Client, type ClientCallback, type ClientChannel } from 'ssh2';
 
 import type { AuditEventService } from '../audit/service.js';
 import { PortForwardSessionService } from './session-service.js';
+
+/**
+ * Exercises the production connection handlers with Node streams and a detached SSH client.
+ *
+ * @returns Rule, transport state and entry points used by TCP and SSH listeners.
+ */
+const createConnectionFixture = () => {
+  const service = new PortForwardSessionService({
+    getDbClient: () => {
+      throw new Error('Forwarding data must not require a database connection.');
+    },
+    auditEventService: { logEvent: async () => null } as unknown as AuditEventService,
+    credentialEncryptionKey: Buffer.alloc(32),
+  });
+  const rule = { targetHost: '127.0.0.1', targetPort: 8080 };
+  const runtime = {
+    client: new Client(),
+    localSockets: new Set<net.Socket>(),
+    remoteSockets: new Set<net.Socket>(),
+    channels: new Set<ClientChannel>(),
+    activeConnectionCount: 0,
+    lastError: undefined as string | undefined,
+  };
+  const handlers = service as unknown as {
+    handleLocalTcpConnection(state: typeof runtime, socket: net.Socket, host: string, port: number): void;
+    handleDynamicTcpConnection(state: typeof runtime, socket: net.Socket): void;
+    pipeRemoteForwardConnection(config: typeof rule, state: typeof runtime, channel: ClientChannel): void;
+  };
+  return { handlers, runtime, rule };
+};
+
+test('SOCKS5 preserves bytes sent with CONNECT and while the SSH channel is opening', async (t) => {
+  const { handlers, runtime } = createConnectionFixture();
+  const socket = new net.Socket();
+  const channel = new PassThrough();
+  t.after(() => {
+    socket.destroy();
+    channel.destroy();
+  });
+  const received: Buffer[] = [];
+  channel.on('data', (data: Buffer) => received.push(data));
+  t.mock.method(socket, 'write', () => true);
+  let accept: ClientCallback | undefined;
+  runtime.client.forwardOut = (_src, _port, _host, _target, callback) => {
+    accept = callback;
+    return runtime.client;
+  };
+  handlers.handleDynamicTcpConnection(runtime, socket);
+  socket.push(Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 31, 144, 65]));
+  await setImmediate();
+  assert.ok(accept);
+  socket.push(Buffer.from('B'));
+  await setImmediate();
+  accept(undefined, channel as unknown as ClientChannel);
+  socket.push(Buffer.from('C'));
+  await setImmediate();
+  assert.equal(Buffer.concat(received).toString(), 'ABC');
+  assert.equal(socket.timeout, 0);
+});
+
+test('a late SSH channel is closed when the initiating socket already disconnected', async () => {
+  const { handlers, runtime, rule } = createConnectionFixture();
+  const socket = new net.Socket();
+  let accept: ClientCallback | undefined;
+  runtime.client.forwardOut = (_src, _port, _host, _target, callback) => {
+    accept = callback;
+    return runtime.client;
+  };
+  handlers.handleLocalTcpConnection(runtime, socket, rule.targetHost, rule.targetPort);
+  socket.destroy();
+  await setImmediate();
+  assert.ok(accept);
+  const channel = new PassThrough();
+  accept(undefined, channel as unknown as ClientChannel);
+  assert.equal(channel.destroyed, true);
+  assert.equal(runtime.channels.size, 0);
+  assert.equal(runtime.activeConnectionCount, 0);
+});
+
+test('a disconnected SSH client fails local channel setup without throwing out of the listener', async (t) => {
+  const { handlers, runtime, rule } = createConnectionFixture();
+  const socket = new net.Socket();
+  t.after(() => {
+    socket.destroy();
+  });
+  handlers.handleLocalTcpConnection(runtime, socket, rule.targetHost, rule.targetPort);
+  await setImmediate();
+  assert.equal(socket.destroyed, true);
+  assert.equal(runtime.activeConnectionCount, 0);
+  assert.ok(runtime.lastError);
+});
+
+test('remote forwarding releases the setup timeout on connect and closes both ends on timeout', async (t) => {
+  for (const connected of [true, false]) {
+    const { handlers, runtime, rule } = createConnectionFixture();
+    const socket = new net.Socket();
+    const channel = new PassThrough();
+    t.after(() => {
+      socket.destroy();
+      channel.destroy();
+    });
+    const dial = t.mock.method(net, 'createConnection', () => socket);
+    handlers.pipeRemoteForwardConnection(rule, runtime, channel as unknown as ClientChannel);
+    dial.mock.restore();
+    assert.equal(socket.timeout, 15_000);
+    if (connected) {
+      socket.emit('connect');
+      assert.equal(socket.timeout, 0);
+      socket.destroy();
+    } else {
+      socket.emit('timeout');
+    }
+    await setImmediate();
+    assert.equal(channel.destroyed, true);
+    assert.equal(runtime.activeConnectionCount, 0);
+  }
+});
 
 test('PortForwardSessionService rejects concurrent starts for the same rule', async () => {
   let resolveRuleLookup: ((value: null) => void) | undefined;

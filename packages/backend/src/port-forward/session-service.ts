@@ -476,7 +476,7 @@ export class PortForwardSessionService {
     }
 
     const localServer = net.createServer((socket) => {
-      this.handleLocalTcpConnection(rule, runtimeState, socket, rule.targetHost ?? '', rule.targetPort ?? 0);
+      this.handleLocalTcpConnection(runtimeState, socket, rule.targetHost ?? '', rule.targetPort ?? 0);
     });
     runtimeState.localServer = localServer;
     await this.listen(localServer, rule.localBindHost, rule.localBindPort);
@@ -494,7 +494,7 @@ export class PortForwardSessionService {
     }
 
     const localServer = net.createServer((socket) => {
-      this.handleDynamicTcpConnection(rule, runtimeState, socket);
+      this.handleDynamicTcpConnection(runtimeState, socket);
     });
     runtimeState.localServer = localServer;
     await this.listen(localServer, rule.localBindHost, rule.localBindPort);
@@ -534,7 +534,6 @@ export class PortForwardSessionService {
   }
 
   private handleLocalTcpConnection(
-    rule: PortForwardRuleWithServer,
     runtimeState: PortForwardRuntimeState,
     socket: net.Socket,
     targetHost: string,
@@ -554,28 +553,10 @@ export class PortForwardSessionService {
       runtimeState.lastError = error.message;
     });
 
-    runtimeState.client.forwardOut(
-      socket.remoteAddress ?? '127.0.0.1',
-      socket.remotePort ?? 0,
-      targetHost,
-      targetPort,
-      (error, channel) => {
-        if (error) {
-          runtimeState.lastError = error.message;
-          socket.destroy();
-          return;
-        }
-
-        this.pipeSocketAndChannel(runtimeState, socket, channel);
-      },
-    );
+    this.openForwardChannel(runtimeState, socket, targetHost, targetPort, 'local');
   }
 
-  private handleDynamicTcpConnection(
-    rule: PortForwardRuleWithServer,
-    runtimeState: PortForwardRuntimeState,
-    socket: net.Socket,
-  ): void {
+  private handleDynamicTcpConnection(runtimeState: PortForwardRuntimeState, socket: net.Socket): void {
     if (runtimeState.activeConnectionCount >= MAX_ACTIVE_CONNECTIONS_PER_RULE) {
       socket.destroy();
       return;
@@ -624,9 +605,15 @@ export class PortForwardSessionService {
       }
 
       stage = 'piping';
+      // Removing a data listener alone leaves the socket flowing while SSH opens the channel.
+      socket.pause();
       socket.off('data', onData);
       const remaining = buffer.subarray(request.consumedBytes);
-      this.handleSocksConnect(rule, runtimeState, socket, request.host, request.port, remaining);
+      if (remaining.length > 0) {
+        socket.unshift(remaining);
+      }
+      socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
+      this.openForwardChannel(runtimeState, socket, request.host, request.port, 'dynamic');
     };
 
     socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
@@ -638,35 +625,57 @@ export class PortForwardSessionService {
     });
   }
 
-  private handleSocksConnect(
-    rule: PortForwardRuleWithServer,
+  /**
+   * Opens the outgoing channel for an accepted local socket. SSH can disconnect
+   * before the request is submitted or while the channel is pending.
+   *
+   * @param runtimeState Runtime owning the connection.
+   * @param socket Accepted local client socket.
+   * @param targetHost Destination seen by the SSH server.
+   * @param targetPort Destination TCP port.
+   * @param mode Whether to acknowledge a SOCKS5 CONNECT before starting the pipes.
+   * @returns Nothing.
+   */
+  private openForwardChannel(
     runtimeState: PortForwardRuntimeState,
     socket: net.Socket,
     targetHost: string,
     targetPort: number,
-    initialData: Buffer<ArrayBufferLike>,
+    mode: 'local' | 'dynamic',
   ): void {
-    socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
-    runtimeState.client.forwardOut(
-      socket.remoteAddress ?? '127.0.0.1',
-      socket.remotePort ?? 0,
-      targetHost,
-      targetPort,
-      (error, channel) => {
-        if (error) {
-          runtimeState.lastError = error.message;
-          writeSocks5Response(socket, 0x05);
-          socket.destroy();
-          return;
-        }
+    const fail = (error: unknown): void => {
+      runtimeState.lastError = error instanceof Error ? error.message : String(error);
+      if (mode === 'dynamic' && !socket.destroyed) {
+        writeSocks5Response(socket, 0x05);
+      }
+      socket.destroy();
+    };
 
-        writeSocks5Response(socket, 0x00);
-        if (initialData.length > 0) {
-          channel.write(initialData);
-        }
-        this.pipeSocketAndChannel(runtimeState, socket, channel);
-      },
-    );
+    try {
+      runtimeState.client.forwardOut(
+        socket.remoteAddress ?? '127.0.0.1',
+        socket.remotePort ?? 0,
+        targetHost,
+        targetPort,
+        (error, channel) => {
+          if (error) {
+            fail(error);
+            return;
+          }
+          if (socket.destroyed) {
+            channel.destroy();
+            return;
+          }
+
+          if (mode === 'dynamic') {
+            writeSocks5Response(socket, 0x00);
+          }
+          this.pipeSocketAndChannel(runtimeState, socket, channel);
+        },
+      );
+    } catch (error: unknown) {
+      fail(error);
+    }
   }
 
   private pipeRemoteForwardConnection(
@@ -686,12 +695,15 @@ export class PortForwardSessionService {
     socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
 
     const cleanup = (): void => {
-      runtimeState.channels.delete(channel);
+      if (runtimeState.channels.delete(channel)) {
+        channel.destroy();
+      }
       runtimeState.remoteSockets.delete(socket);
       runtimeState.activeConnectionCount = Math.max(0, runtimeState.activeConnectionCount - 1);
     };
 
     socket.once('connect', () => {
+      socket.setTimeout(0);
       socket.pipe(channel);
       channel.pipe(socket);
     });
@@ -699,7 +711,6 @@ export class PortForwardSessionService {
     socket.once('close', cleanup);
     socket.once('error', (error) => {
       runtimeState.lastError = error.message;
-      channel.destroy();
     });
     channel.once('close', () => socket.destroy());
     channel.once('error', (error: Error) => {
