@@ -67,7 +67,7 @@ flowchart TD
 
 SSH error and close handlers act only on the runtime that registered them. A delayed event from an old client cannot stop a restarted rule. A failed transport skips remote listener cancellation and releases the local resources directly. If cancellation fails during an explicit stop, the backend logs the error and continues cleanup. A failure to persist the final metadata is also logged.
 
-Explicit stop removes the runtime registry entry before closing SSH/listener resources, so transport close events cannot re-enter the unexpected-close path and dispose the same rule twice.
+Explicit stop removes the runtime registry entry before closing SSH/listener resources, so transport close events cannot re-enter the unexpected-close path and dispose the same rule twice. Manual stop and shutdown close active forwarding sockets and channels before waiting for the remote listener to be cancelled. If the server does not acknowledge cancellation within two seconds, the backend destroys the rule's dedicated SSH connection and logs a warning. This leaves time for other cleanup within Main's four-second shutdown grace period.
 
 Forwarding implementations:
 

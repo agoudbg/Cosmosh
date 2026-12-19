@@ -114,6 +114,8 @@ export type StopPortForwardRuleResult =
 
 const MAX_ACTIVE_CONNECTIONS_PER_RULE = 64;
 const FORWARD_CONNECTION_TIMEOUT_MS = 15_000;
+// Leave time for the rest of backend shutdown within Main's four-second grace period.
+const REMOTE_LISTENER_CANCEL_TIMEOUT_MS = 2_000;
 
 /**
  * Maps a persisted rule and in-memory runtime state into API item shape.
@@ -859,20 +861,7 @@ export class PortForwardSessionService {
       runtimeState.client.off('tcp connection', runtimeState.tcpConnectionListener);
     }
 
-    const { boundHost, boundPort } = runtimeState;
-    if (reason === 'stop' && boundHost && boundPort && !runtimeState.localServer) {
-      try {
-        await new Promise<void>((resolve, reject) => {
-          runtimeState.client.unforwardIn(boundHost, boundPort, (error) => (error ? reject(error) : resolve()));
-        });
-      } catch (error: unknown) {
-        console.warn('[port-forward] Failed to cancel the remote listener before closing SSH.', {
-          ruleId: runtimeState.ruleId,
-          error,
-        });
-      }
-    }
-
+    // Stop data flow immediately, even if the server is slow to acknowledge cancellation.
     for (const socket of runtimeState.localSockets) {
       socket.destroy();
     }
@@ -887,6 +876,28 @@ export class PortForwardSessionService {
       channel.destroy();
     }
     runtimeState.channels.clear();
+    runtimeState.activeConnectionCount = 0;
+
+    const { boundHost, boundPort } = runtimeState;
+    if (reason === 'stop' && boundHost && boundPort && !runtimeState.localServer) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Timed out waiting for remote listener cancellation.'));
+            runtimeState.client.destroy();
+          }, REMOTE_LISTENER_CANCEL_TIMEOUT_MS);
+          runtimeState.client.unforwardIn(boundHost, boundPort, (error) => (error ? reject(error) : resolve()));
+        });
+      } catch (error: unknown) {
+        console.warn('[port-forward] Failed to cancel the remote listener before closing SSH.', {
+          ruleId: runtimeState.ruleId,
+          error,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     if (runtimeState.localServer) {
       await new Promise<void>((resolve) => {
@@ -896,7 +907,6 @@ export class PortForwardSessionService {
     }
 
     runtimeState.client.end();
-    runtimeState.activeConnectionCount = 0;
   }
 
   /**

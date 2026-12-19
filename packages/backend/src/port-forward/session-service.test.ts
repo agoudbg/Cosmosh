@@ -317,6 +317,59 @@ test('PortForwardSessionService removes active ownership before stopping transpo
   assert.equal(updates.length, 2);
 });
 
+test('remote stop closes existing connections before awaiting listener cancellation', async (t) => {
+  const { service, input, clients } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  const socket = new net.Socket();
+  const channel = new PassThrough();
+  t.after(() => {
+    socket.destroy();
+    channel.destroy();
+  });
+  const dial = t.mock.method(net, 'createConnection', () => socket);
+  clients[0].emit(
+    'tcp connection',
+    {},
+    () => channel,
+    () => assert.fail('Expected a forwarded connection.'),
+  );
+  dial.mock.restore();
+  socket.emit('connect');
+  assert.equal(socket.destroyed, false);
+  let closedAtCancellation = false;
+  clients[0].unforwardIn = (_host, _port, done) => {
+    closedAtCancellation = socket.destroyed && channel.destroyed;
+    done?.();
+    return clients[0];
+  };
+  assert.equal((await service.stopRule(input.ruleId)).type, 'success');
+  assert.equal(closedAtCancellation, true);
+});
+
+test('shutdown finishes within the main process grace period when listener cancellation stalls', async (t) => {
+  const { service, input, clients } = createRemoteRuleFixture(t);
+  assert.equal((await service.startRule(input)).type, 'success');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const logged = t.mock.method(console, 'warn', () => undefined);
+  const destroy = t.mock.method(clients[0], 'destroy');
+  let acknowledge: (() => void) | undefined;
+  clients[0].unforwardIn = (_host, _port, done) => {
+    acknowledge = () => done?.();
+    return clients[0];
+  };
+  const stopping = service.stop();
+  await setImmediate();
+  assert.ok(acknowledge);
+  assert.equal(destroy.mock.callCount(), 0);
+  t.mock.timers.tick(3_999);
+  await setImmediate();
+  const destroyedInTime = destroy.mock.callCount();
+  acknowledge();
+  await stopping;
+  assert.equal(destroyedInTime, 1);
+  assert.equal(logged.mock.callCount(), 1);
+});
+
 test('an SSH disconnect during explicit remote stop does not interrupt cleanup', async (t) => {
   const { service, input, clients, ended, updates } = createRemoteRuleFixture(t);
   assert.equal((await service.startRule(input)).type, 'success');
