@@ -94,6 +94,7 @@ Runtime constraints:
 - Non-localhost local bind hosts are allowed for advanced users, but renderer UI must show an explicit risk warning.
 - Each active rule is limited to 64 concurrent connections.
 - Connection setup has a 15-second timeout. Established connections can remain idle, including remote forwards. A channel that opens after its local socket closes is released immediately.
+- On a clean TCP EOF, the connection still counts toward the rule limit until SSH finishes sending buffered bytes. Errors and explicit stops close the connection without waiting for a window update from the peer.
 - Dynamic forwarding pauses the local socket while SSH opens the channel. Bytes following the SOCKS5 request and bytes received during setup reach the target in order.
 - SOCKS5 supports no-auth TCP CONNECT for IPv4, IPv6, and domain targets. UDP ASSOCIATE, BIND, and authentication are unsupported.
 

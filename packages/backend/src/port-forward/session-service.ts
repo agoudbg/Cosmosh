@@ -600,16 +600,8 @@ export class PortForwardSessionService {
       return;
     }
 
-    const cleanup = this.trackLocalSocket(runtimeState, socket);
-
-    socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
-    socket.once('timeout', () => socket.destroy());
-    socket.once('close', cleanup);
-    socket.once('error', (error) => {
-      runtimeState.lastError = error.message;
-    });
-
-    this.openForwardChannel(runtimeState, socket, targetHost, targetPort, 'local');
+    const attach = this.trackForwardSocket(runtimeState, socket, 'local');
+    this.openForwardChannel(runtimeState, socket, targetHost, targetPort, 'local', attach);
   }
 
   private handleDynamicTcpConnection(runtimeState: PortForwardRuntimeState, socket: net.Socket): void {
@@ -620,7 +612,7 @@ export class PortForwardSessionService {
 
     let stage: 'greeting' | 'request' | 'piping' = 'greeting';
     let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-    const cleanup = this.trackLocalSocket(runtimeState, socket);
+    const attach = this.trackForwardSocket(runtimeState, socket, 'local');
 
     const onData = (chunk: Buffer): void => {
       buffer = Buffer.concat([buffer, chunk]);
@@ -669,16 +661,10 @@ export class PortForwardSessionService {
         socket.unshift(remaining);
       }
       socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
-      this.openForwardChannel(runtimeState, socket, request.host, request.port, 'dynamic');
+      this.openForwardChannel(runtimeState, socket, request.host, request.port, 'dynamic', attach);
     };
 
-    socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
     socket.on('data', onData);
-    socket.once('timeout', () => socket.destroy());
-    socket.once('close', cleanup);
-    socket.once('error', (error) => {
-      runtimeState.lastError = error.message;
-    });
   }
 
   /**
@@ -690,6 +676,7 @@ export class PortForwardSessionService {
    * @param targetHost Destination seen by the SSH server.
    * @param targetPort Destination TCP port.
    * @param mode Whether to acknowledge a SOCKS5 CONNECT before starting the pipes.
+   * @param attach Binds the opened SSH channel to the tracked socket.
    * @returns Nothing.
    */
   private openForwardChannel(
@@ -698,6 +685,7 @@ export class PortForwardSessionService {
     targetHost: string,
     targetPort: number,
     mode: 'local' | 'dynamic',
+    attach: (channel: ClientChannel) => void,
   ): void {
     const fail = (error: unknown): void => {
       runtimeState.lastError = error instanceof Error ? error.message : String(error);
@@ -726,7 +714,8 @@ export class PortForwardSessionService {
           if (mode === 'dynamic') {
             writeSocks5Response(socket, 0x00);
           }
-          this.pipeSocketAndChannel(runtimeState, socket, channel);
+          attach(channel);
+          this.pipeSocketAndChannel(socket, channel);
         },
       );
     } catch (error: unknown) {
@@ -744,75 +733,82 @@ export class PortForwardSessionService {
       return;
     }
 
-    runtimeState.channels.add(channel);
-    runtimeState.activeConnectionCount += 1;
     const socket = net.createConnection({ host: rule.targetHost, port: rule.targetPort });
-    runtimeState.remoteSockets.add(socket);
-    socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
-
-    const cleanup = (): void => {
-      if (runtimeState.channels.delete(channel)) {
-        channel.destroy();
-      }
-      runtimeState.remoteSockets.delete(socket);
-      runtimeState.activeConnectionCount = Math.max(0, runtimeState.activeConnectionCount - 1);
-    };
-
-    socket.once('connect', () => {
-      socket.setTimeout(0);
-      socket.pipe(channel);
-      channel.pipe(socket);
-    });
-    socket.once('timeout', () => socket.destroy());
-    socket.once('close', cleanup);
-    socket.once('error', (error) => {
-      runtimeState.lastError = error.message;
-    });
+    const attach = this.trackForwardSocket(runtimeState, socket, 'remote');
+    attach(channel);
+    socket.once('connect', () => this.pipeSocketAndChannel(socket, channel));
     channel.once('close', () => socket.destroy());
-    channel.once('error', (error: Error) => {
-      runtimeState.lastError = error.message;
-      socket.destroy();
-    });
   }
 
-  private pipeSocketAndChannel(
-    runtimeState: PortForwardRuntimeState,
-    socket: net.Socket,
-    channel: ClientChannel,
-  ): void {
-    runtimeState.channels.add(channel);
+  private pipeSocketAndChannel(socket: net.Socket, channel: ClientChannel): void {
     socket.setTimeout(0);
     socket.pipe(channel);
     channel.pipe(socket);
-
-    const cleanupChannel = (): void => {
-      runtimeState.channels.delete(channel);
-    };
-
-    channel.once('close', cleanupChannel);
-    channel.once('error', (error: Error) => {
-      runtimeState.lastError = error.message;
-      socket.destroy();
-    });
-    socket.once('close', () => {
-      channel.destroy();
-    });
   }
 
   /**
-   * Tracks a locally accepted socket so stop/shutdown can always tear it down.
+   * Owns one connection from TCP setup through the last buffered SSH write.
    *
-   * @param runtimeState Rule runtime that owns the socket.
-   * @param socket Accepted client socket.
-   * @returns Cleanup callback that is safe to attach to the socket close event.
+   * @param runtimeState Rule runtime that owns the connection.
+   * @param socket Accepted local socket or outbound connection to the local target.
+   * @param side Which socket collection should own this connection.
+   * @returns A callback to attach the SSH channel once available.
    */
-  private trackLocalSocket(runtimeState: PortForwardRuntimeState, socket: net.Socket): () => void {
-    runtimeState.localSockets.add(socket);
+  private trackForwardSocket(
+    runtimeState: PortForwardRuntimeState,
+    socket: net.Socket,
+    side: 'local' | 'remote',
+  ): (channel: ClientChannel) => void {
+    const sockets = side === 'local' ? runtimeState.localSockets : runtimeState.remoteSockets;
+    sockets.add(socket);
     runtimeState.activeConnectionCount += 1;
+    let channel: ClientChannel | undefined;
 
-    return (): void => {
-      runtimeState.localSockets.delete(socket);
-      runtimeState.activeConnectionCount = Math.max(0, runtimeState.activeConnectionCount - 1);
+    const release = (): void => {
+      if (!sockets.delete(socket)) {
+        return;
+      }
+      runtimeState.activeConnectionCount -= 1;
+      if (channel && runtimeState.channels.delete(channel)) {
+        channel.destroy();
+      }
+    };
+
+    socket.setTimeout(FORWARD_CONNECTION_TIMEOUT_MS);
+    socket.once('timeout', () => socket.destroy());
+    socket.once('error', (error) => {
+      runtimeState.lastError = error.message;
+    });
+    socket.once('close', (hadError) => {
+      // pipe() has ended the writable side, but ssh2 may still need a window update.
+      // destroy() sends CHANNEL_CLOSE immediately and would discard those bytes.
+      if (
+        !hadError &&
+        socket.readableEnded &&
+        channel?.writableEnded &&
+        !channel.writableFinished &&
+        runtimeState.channels.has(channel)
+      ) {
+        channel.once('finish', release);
+        return;
+      }
+      release();
+    });
+
+    return (opened) => {
+      channel = opened;
+      runtimeState.channels.add(opened);
+      opened.once('close', () => {
+        runtimeState.channels.delete(opened);
+        if (socket.destroyed) {
+          release();
+        }
+      });
+      opened.once('error', (error: Error) => {
+        runtimeState.lastError = error.message;
+        socket.destroy();
+        release();
+      });
     };
   }
 

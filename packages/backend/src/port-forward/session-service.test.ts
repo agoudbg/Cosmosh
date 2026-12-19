@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { PassThrough } from 'node:stream';
+import { Duplex, PassThrough } from 'node:stream';
 import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
@@ -127,6 +127,88 @@ test('remote forwarding releases the setup timeout on connect and closes both en
     assert.equal(runtime.activeConnectionCount, 0);
   }
 });
+
+/**
+ * Holds a write at the SSH boundary while the TCP peer sends a final response and EOF.
+ *
+ * @param t Test context for restoring socket methods.
+ * @param mode Forwarding direction to exercise.
+ * @returns The blocked write and owning runtime for cleanup assertions.
+ */
+const blockFinalWrite = async (t: TestContext, mode: 'local' | 'dynamic' | 'remote') => {
+  const { handlers, runtime, rule } = createConnectionFixture();
+  const socket = new net.Socket();
+  let finishWrite: (() => void) | undefined;
+  const channel = new Duplex({
+    read() {},
+    write(_chunk, _encoding, done) {
+      finishWrite = done;
+    },
+  });
+  t.after(() => {
+    socket.destroy();
+    channel.destroy();
+  });
+  const transport = channel as unknown as ClientChannel;
+  if (mode === 'remote') {
+    const dial = t.mock.method(net, 'createConnection', () => socket);
+    handlers.pipeRemoteForwardConnection(rule, runtime, transport);
+    dial.mock.restore();
+    socket.emit('connect');
+  } else {
+    runtime.client.forwardOut = (_src, _port, _host, _target, callback) => {
+      assert.ok(callback);
+      callback(undefined, transport);
+      return runtime.client;
+    };
+    if (mode === 'local') {
+      handlers.handleLocalTcpConnection(runtime, socket, rule.targetHost, rule.targetPort);
+    } else {
+      t.mock.method(socket, 'write', () => true);
+      handlers.handleDynamicTcpConnection(runtime, socket);
+      socket.push(Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 31, 144]));
+      await setImmediate();
+    }
+  }
+  socket.push(Buffer.from('response'));
+  socket.push(null);
+  await setImmediate();
+  assert.ok(finishWrite);
+  assert.equal(socket.readableEnded, true);
+  assert.equal(channel.writableEnded, true);
+  assert.equal(channel.writableFinished, false);
+  assert.equal(socket.destroyed, true);
+  return { runtime, channel, finishWrite };
+};
+
+for (const mode of ['remote', 'local', 'dynamic'] as const) {
+  test(`${mode} forwarding drains pending SSH writes after a clean TCP EOF`, async (t) => {
+    const { runtime, channel, finishWrite } = await blockFinalWrite(t, mode);
+    assert.equal(channel.destroyed, false);
+    assert.equal(runtime.channels.size, 1);
+    assert.equal(runtime.activeConnectionCount, 1);
+    finishWrite();
+    await setImmediate();
+    assert.equal(channel.writableFinished, true);
+    assert.equal(channel.destroyed, true);
+    assert.equal(runtime.channels.size, 0);
+    assert.equal(runtime.remoteSockets.size + runtime.localSockets.size, 0);
+    assert.equal(runtime.activeConnectionCount, 0);
+  });
+}
+
+for (const event of ['error', 'close'] as const) {
+  test(`a channel ${event} releases a pending write without waiting for finish`, async (t) => {
+    const { runtime, channel } = await blockFinalWrite(t, 'remote');
+    const error = event === 'error' ? new Error('Peer reset') : undefined;
+    channel.destroy(error);
+    await setImmediate();
+    assert.equal(runtime.lastError, error?.message);
+    assert.equal(runtime.channels.size, 0);
+    assert.equal(runtime.remoteSockets.size, 0);
+    assert.equal(runtime.activeConnectionCount, 0);
+  });
+}
 
 test('PortForwardSessionService rejects concurrent starts for the same rule', async () => {
   let resolveRuleLookup: ((value: null) => void) | undefined;
